@@ -1,0 +1,9 @@
+requests
+pandas
+PyQt6
+pyinstaller
+aiofiles
+aiohttp
+opencv-python
+google-generativeai
+pillow

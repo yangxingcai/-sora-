@@ -1,0 +1,182 @@
+{
+  "api_key": "sk-mD6G6OuKU9dJagrzplau9A0p1rFne3tMimA1abwTty3djf7e",
+  "api_platform": "云雾",
+  "thread_count": 100,
+  "retry_count": 1,
+  "save_path": "D:/自媒体工作相关/生财有术实践项目/Youtube短视频复刻/kpop11",
+  "image_ratio": "9:16",
+  "style_library": {
+    "写实主义": {
+      "name": "写实主义",
+      "content": "极致写实主义风格，高质量图片，不要模糊的，不清晰的图片，不要卡通的",
+      "category": "自定义风格",
+      "created_time": "2025-09-20 20:26:19",
+      "usage_count": 32
+    },
+    "3D": {
+      "name": "3D",
+      "content": "现代3D动画风格，皮克斯风格，风格化角色，电影级光照，柔和的全局光，色彩鲜艳丰富，杰作，8K分辨率，极致细节，高质量CG渲染，焦点清晰",
+      "category": "自定义风格",
+      "created_time": "2025-09-25 18:10:34",
+      "usage_count": 133
+    },
+    "超写实风格": {
+      "name": "超写实风格",
+      "content": "一张充满动感的超写实主义，画面融合了真人摄影的质感与CG数字艺术的光滑感，8K分辨率，高能量动态捕捉，不要3D动画风格。",
+      "category": "自定义风格",
+      "created_time": "2025-10-06 15:57:53",
+      "usage_count": 25
+    }
+  },
+  "current_style": "写实主义",
+  "custom_style_content": "极致写实主义风格，高质量图片，不要模糊的，不清晰的图片，不要卡通的",
+  "window_geometry": {
+    "width": 1536,
+    "height": 801,
+    "x": 0,
+    "y": -7
+  },
+  "category_links": {
+    "pop": [
+      {
+        "name": "紫发",
+        "path": "images/pop/紫发女人.png",
+        "url": ""
+      },
+      {
+        "name": "红发",
+        "path": "images/pop/红发女人.png",
+        "url": ""
+      }
+    ],
+    "kpop2": [
+      {
+        "name": "紫发辫子小女孩",
+        "path": "images/kpop2/紫发辫子小女孩.png",
+        "url": ""
+      },
+      {
+        "name": "黑发男人卡通",
+        "path": "images/kpop2/黑发男人_1.png",
+        "url": ""
+      },
+      {
+        "name": "紫色机器人女人",
+        "path": "images/kpop2/紫色机器人女人.png",
+        "url": ""
+      },
+      {
+        "name": "银发粉背心男人",
+        "path": "images/kpop2/银发粉背心男人.png",
+        "url": ""
+      },
+      {
+        "name": "红发花衬衫男人",
+        "path": "images/kpop2/红发花衬衫男人.png",
+        "url": ""
+      },
+      {
+        "name": "紫发妈妈",
+        "path": "images/kpop2/紫发妹.png",
+        "url": ""
+      }
+    ],
+    "猫猫狗狗": [
+      {
+        "name": "白色小猫",
+        "path": "images/猫猫狗狗/白色小猫.png",
+        "url": ""
+      },
+      {
+        "name": "燕尾服哈士奇",
+        "path": "images/猫猫狗狗/燕尾服哈士奇.png",
+        "url": ""
+      },
+      {
+        "name": "红色机甲",
+        "path": "images/猫猫狗狗/红色机甲.png",
+        "url": ""
+      }
+    ],
+    "kpop10": [
+      {
+        "name": "男美人鱼",
+        "path": "images/kpop10/男美人鱼.png",
+        "url": ""
+      },
+      {
+        "name": "女美人鱼",
+        "path": "images/kpop10/女美人鱼.png",
+        "url": ""
+      },
+      {
+        "name": "亚洲男",
+        "path": "images/kpop10/亚洲男.png",
+        "url": ""
+      },
+      {
+        "name": "鲨鱼",
+        "path": "images/kpop10/鲨鱼.png",
+        "url": ""
+      },
+      {
+        "name": "角色D",
+        "path": "images/kpop10/角色D.png",
+        "url": ""
+      }
+    ],
+    "kpop11": [
+      {
+        "name": "紫发女人",
+        "path": "images/kpop11/紫发女人.png",
+        "url": ""
+      },
+      {
+        "name": "红发女人",
+        "path": "images/kpop11/红发女人.png",
+        "url": ""
+      },
+      {
+        "name": "耶稣",
+        "path": "images/kpop11/耶稣.png",
+        "url": ""
+      },
+      {
+        "name": "黑发追击者",
+        "path": "images/kpop11/黑发男人.png",
+        "url": ""
+      }
+    ]
+  },
+  "key_library": {
+    "core-2分": {
+      "name": "core-2分",
+      "api_key": "sk-JCvPhK9Ev3uMgPVI6YrXTPwzRZZEBv1V9yT102kDMapC0zHu",
+      "platform": "apicore",
+      "created_time": "2025-10-16 19:23:19",
+      "last_used": "2025-10-16 20:57:05"
+    },
+    "API-易-5分": {
+      "name": "API-易-5分",
+      "api_key": "sk-MUUAEDhoP9OBX3y64a03F32163Dd4816B51e5dE3D476Af05",
+      "platform": "API易",
+      "created_time": "2025-10-16 19:32:02",
+      "last_used": "2025-10-16 20:57:07"
+    },
+    "云雾-2分": {
+      "name": "云雾-2分",
+      "api_key": "sk-mD6G6OuKU9dJagrzplau9A0p1rFne3tMimA1abwTty3djf7e",
+      "platform": "云雾",
+      "created_time": "2025-10-16 20:09:17",
+      "last_used": "2025-10-21 15:02:04"
+    }
+  },
+  "current_key_name": "云雾-2分",
+  "google_api_key": "AIzaSyAbEwinqBRGu26Cuq0dp53heFmP-Y_-sF0",
+  "video_scene_threshold": 0.5,
+  "video_min_scene_length": 15,
+  "video_prompt_template": "请分析这张图片，并按照以下格式生成详细的图片描述提示词：\n\n[主体]\n角色：（描述画面中的主要人物或物体）\n表情：（描述表情状态）\n动作：（详细描述正在进行的动作）\n\n[环境]\n（描述场景环境）\n\n[时间]\n（白天/夜晚等）\n\n[天气]\n（天气状况）\n\n[视角]\n（平视/仰视/俯视等）\n\n[景别]\n（全景/中景/近景/特写）\n\n请用简洁准确的语言描述，不要添加多余的修饰。",
+  "video_ai_model": "models/gemini-2.5-pro",
+  "video_ai_temperature": 0.4,
+  "video_interval": 0.3
+}
