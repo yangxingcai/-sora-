@@ -33,8 +33,8 @@
   "window_geometry": {
     "width": 1536,
     "height": 801,
-    "x": -474,
-    "y": 353
+    "x": -37,
+    "y": 272
   },
   "category_links": {
     "pop": [
@@ -168,15 +168,15 @@
       "api_key": "sk-mD6G6OuKU9dJagrzplau9A0p1rFne3tMimA1abwTty3djf7e",
       "platform": "云雾",
       "created_time": "2025-10-16 20:09:17",
-      "last_used": "2025-10-21 16:17:26"
+      "last_used": "2025-10-21 19:24:42"
     }
   },
   "current_key_name": "云雾-2分",
   "google_api_key": "AIzaSyAbEwinqBRGu26Cuq0dp53heFmP-Y_-sF0",
-  "video_scene_threshold": 0.5,
+  "video_scene_threshold": 0.15,
   "video_min_scene_length": 15,
   "video_prompt_template": "请分析这张图片，并按照以下格式生成详细的图片描述提示词：\n\n[主体]\n角色：（描述画面中的主要人物或物体）\n表情：（描述表情状态）\n动作：（详细描述正在进行的动作）\n\n[环境]\n（描述场景环境）\n\n[时间]\n（白天/夜晚等）\n\n[天气]\n（天气状况）\n\n[视角]\n（平视/仰视/俯视等）\n\n[景别]\n（全景/中景/近景/特写）\n\n请用简洁准确的语言描述，不要添加多余的修饰。",
   "video_ai_model": "models/gemini-2.5-pro",
   "video_ai_temperature": 0.4,
-  "video_interval": 0.3
+  "video_interval": 2.0
 }

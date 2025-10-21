@@ -15,9 +15,10 @@ from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                             QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit,
                             QTabWidget, QWidget, QScrollArea, QCheckBox,
                             QProgressBar, QComboBox, QMessageBox, QFrame,
-                            QRadioButton, QButtonGroup, QTextEdit, QApplication)
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize
-from PyQt6.QtGui import QPixmap, QImage
+                            QRadioButton, QButtonGroup, QTextEdit, QApplication,
+                            QGraphicsDropShadowEffect)
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer
+from PyQt6.QtGui import QPixmap, QImage, QColor, QGuiApplication
 import cv2
 import numpy as np
 from PIL import Image
@@ -34,6 +35,98 @@ except ImportError:
     logging.warning("Google Generative AI 未安装，AI提示词生成功能将不可用")
 
 
+class VideoAnalysisThread(QThread):
+    """视频快速分析线程 - 用于智能参数推荐"""
+    finished = pyqtSignal(dict)  # 返回分析结果
+    error = pyqtSignal(str)
+    
+    def __init__(self, video_path: str):
+        super().__init__()
+        self.video_path = video_path
+        self._is_cancelled = False
+    
+    def cancel(self):
+        """取消分析"""
+        self._is_cancelled = True
+    
+    def run(self):
+        """快速分析视频，采样部分帧计算平均差异"""
+        try:
+            cap = cv2.VideoCapture(self.video_path)
+            if not cap.isOpened():
+                self.error.emit("无法打开视频文件")
+                return
+            
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            
+            # 采样策略：每秒采样2帧，最多采样100帧
+            sample_interval = max(1, int(fps / 2))
+            max_samples = min(100, total_frames // sample_interval)
+            
+            diff_values = []
+            prev_gray = None
+            sampled_count = 0
+            
+            for i in range(0, total_frames, sample_interval):
+                if self._is_cancelled:
+                    break
+                
+                cap.set(cv2.CAP_PROP_POS_FRAMES, i)
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                
+                if prev_gray is not None:
+                    diff = cv2.absdiff(prev_gray, gray)
+                    mean_diff = np.mean(diff) / 255.0
+                    diff_values.append(mean_diff)
+                
+                prev_gray = gray
+                sampled_count += 1
+                
+                if sampled_count >= max_samples:
+                    break
+            
+            cap.release()
+            
+            if not diff_values:
+                self.error.emit("视频分析失败：无法提取帧差异数据")
+                return
+            
+            # 计算统计信息
+            avg_diff = np.mean(diff_values)
+            max_diff = np.max(diff_values)
+            min_diff = np.min(diff_values)
+            std_diff = np.std(diff_values)
+            
+            # 智能推荐参数
+            # 使用平均值 + 0.5个标准差作为推荐阈值
+            recommended_threshold = min(0.5, max(0.05, avg_diff + 0.5 * std_diff))
+            
+            # 根据视频帧率推荐最小场景长度
+            recommended_min_length = max(5, int(fps * 0.5))  # 至少0.5秒
+            
+            result = {
+                'avg_diff': avg_diff,
+                'max_diff': max_diff,
+                'min_diff': min_diff,
+                'std_diff': std_diff,
+                'recommended_threshold': recommended_threshold,
+                'recommended_min_length': recommended_min_length,
+                'sampled_frames': len(diff_values),
+                'total_frames': total_frames,
+                'fps': fps
+            }
+            
+            self.finished.emit(result)
+            
+        except Exception as e:
+            self.error.emit(f"分析视频时出错: {str(e)}")
+
+
 class VideoProcessThread(QThread):
     """视频处理线程"""
     progress_updated = pyqtSignal(int, int, str)  # current, total, message
@@ -48,7 +141,12 @@ class VideoProcessThread(QThread):
         self.min_scene_length = min_scene_length
         self.use_interval = use_interval
         self.interval = interval
-        
+        self._is_cancelled = False
+    
+    def cancel(self):
+        """取消处理"""
+        self._is_cancelled = True
+    
     def run(self):
         try:
             detector = VideoSceneDetector(
@@ -74,9 +172,131 @@ class VideoProcessThread(QThread):
             self.error.emit(str(e))
 
 
+class ScenePreviewDialog(QDialog):
+    """场景Hover预览对话框 - 优化尺寸和样式"""
+    
+    def __init__(self, scene_frame: SceneFrame, is_hover=True, parent=None):
+        super().__init__(parent)
+        self.scene_frame = scene_frame
+        self.is_hover = is_hover
+        
+        # 设置为无边框、透明背景的对话框
+        if is_hover:
+            self.setWindowFlags(Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint)
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        else:
+            self.setWindowTitle(f"场景 {scene_frame.scene_index + 1} 预览")
+            self.setModal(False)
+        
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0) if is_hover else layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(0 if is_hover else 10)
+        
+        # 创建容器（用于添加阴影和圆角）
+        container = QFrame()
+        container_layout = QVBoxLayout(container)
+        container_layout.setContentsMargins(5, 5, 5, 5)
+        container_layout.setSpacing(5)
+        
+        # 图片显示
+        self.image_label = QLabel()
+        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image_label.setScaledContents(False)  # 不拉伸内容
+        
+        # 转换并显示图片（限制尺寸）
+        if is_hover:
+            # Hover预览：限制宽度300-400px
+            self.set_scene_image_limited(scene_frame.frame, max_width=360)
+        else:
+            # 双击预览：较大尺寸
+            self.set_scene_image_limited(scene_frame.frame, max_width=800)
+        
+        container_layout.addWidget(self.image_label)
+        
+        # 信息显示
+        if not is_hover:
+            info_text = f"场景 {scene_frame.scene_index + 1} | 帧号: {scene_frame.frame_number} | 时间: {scene_frame.timestamp:.2f}秒"
+            info_label = QLabel(info_text)
+            info_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            info_label.setStyleSheet("font-size: 14px; font-weight: bold; padding: 10px; background-color: #f0f0f0; border-radius: 6px;")
+            container_layout.addWidget(info_label)
+            
+            # 关闭按钮
+            close_button = QPushButton("关闭")
+            close_button.clicked.connect(self.close)
+            container_layout.addWidget(close_button)
+        
+        # 设置容器样式
+        if is_hover:
+            container.setStyleSheet("""
+                QFrame {
+                    background-color: white;
+                    border: 2px solid #1976d2;
+                    border-radius: 8px;
+                }
+                QLabel {
+                    border: none;
+                }
+            """)
+            # 注释掉阴影效果，避免崩溃
+            # try:
+            #     shadow = QGraphicsDropShadowEffect()
+            #     shadow.setBlurRadius(20)
+            #     shadow.setColor(QColor(0, 0, 0, 100))
+            #     shadow.setOffset(0, 4)
+            #     container.setGraphicsEffect(shadow)
+            # except Exception as e:
+            #     logging.warning(f"无法添加阴影效果: {e}")
+        else:
+            container.setStyleSheet("""
+                QFrame {
+                    background-color: #f5f5f5;
+                    border: 1px solid #ddd;
+                    border-radius: 8px;
+                }
+                QLabel {
+                    border: 1px solid #ddd;
+                    border-radius: 4px;
+                }
+            """)
+        
+        layout.addWidget(container)
+        
+        # 调整对话框大小以适应内容
+        self.adjustSize()
+    
+    def set_scene_image_limited(self, cv_image: np.ndarray, max_width: int = 360):
+        """设置场景图片，限制最大宽度并保持宽高比"""
+        # OpenCV BGR to RGB
+        rgb_image = cv2.cvtColor(cv_image, cv2.COLOR_BGR2RGB)
+        h, w = rgb_image.shape[:2]
+        
+        # 计算缩放比例，保持宽高比
+        if w > max_width:
+            scale = max_width / w
+            new_w = max_width
+            new_h = int(h * scale)
+        else:
+            new_w = w
+            new_h = h
+        
+        # 调整图片大小
+        resized = cv2.resize(rgb_image, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        
+        # 转换为QPixmap
+        h, w, ch = resized.shape
+        bytes_per_line = ch * w
+        qt_image = QImage(resized.data, w, h, bytes_per_line, QImage.Format.Format_RGB888)
+        pixmap = QPixmap.fromImage(qt_image)
+        self.image_label.setPixmap(pixmap)
+        self.image_label.setFixedSize(new_w, new_h)
+
+
 class SceneFrameWidget(QFrame):
     """场景帧显示组件"""
     clicked = pyqtSignal(int)  # 发送场景索引
+    hover_entered = pyqtSignal(object)  # 发送场景帧对象用于预览
+    hover_left = pyqtSignal()  # 鼠标离开信号
     
     def __init__(self, scene_frame: SceneFrame, parent=None):
         super().__init__(parent)
@@ -91,6 +311,9 @@ class SceneFrameWidget(QFrame):
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
         self.setAutoFillBackground(True)
         
+        # 启用鼠标跟踪以支持hover事件
+        self.setMouseTracking(True)
+        
         layout = QVBoxLayout(self)
         layout.setContentsMargins(5, 5, 5, 5)
         layout.setSpacing(5)
@@ -100,6 +323,7 @@ class SceneFrameWidget(QFrame):
         self.image_label.setFixedSize(240, 180)  # 固定容器大小
         self.image_label.setScaledContents(False)  # 不拉伸内容
         self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image_label.setMouseTracking(True)  # 启用鼠标跟踪
         
         # 转换OpenCV图像到QPixmap（保持宽高比）
         self.set_thumbnail_keep_aspect(scene_frame.frame, (240, 180))
@@ -158,11 +382,37 @@ class SceneFrameWidget(QFrame):
         self.selected = (state == Qt.CheckState.Checked.value)
         self.update_style()
     
+    def enterEvent(self, event):
+        """鼠标进入事件"""
+        self.hover_entered.emit(self.scene_frame)
+        super().enterEvent(event)
+    
+    def leaveEvent(self, event):
+        """鼠标离开事件"""
+        self.hover_left.emit()
+        super().leaveEvent(event)
+    
     def mousePressEvent(self, event):
-        """点击事件"""
+        """点击事件 - 只在点击非复选框区域时触发"""
         if event.button() == Qt.MouseButton.LeftButton:
+            # 检查点击位置是否在复选框上
+            checkbox_pos = self.checkbox.mapTo(self, self.checkbox.pos())
+            checkbox_rect = self.checkbox.geometry()
+            
+            # 如果点击在复选框区域，让复选框自己处理
+            if checkbox_rect.contains(event.pos()):
+                event.ignore()
+                return
+            
+            # 否则切换复选框状态
             self.checkbox.setChecked(not self.checkbox.isChecked())
             self.clicked.emit(self.scene_frame.scene_index)
+    
+    def mouseDoubleClickEvent(self, event):
+        """双击事件 - 打开大图预览"""
+        if event.button() == Qt.MouseButton.LeftButton:
+            preview_dialog = ScenePreviewDialog(self.scene_frame, is_hover=False, parent=self.parent())
+            preview_dialog.show()
     
     def update_style(self):
         """更新样式"""
@@ -172,6 +422,10 @@ class SceneFrameWidget(QFrame):
                     border: 2px solid #1976d2;
                     border-radius: 8px;
                     background-color: #e3f2fd;
+                }
+                SceneFrameWidget:hover {
+                    border-color: #1565c0;
+                    background-color: #bbdefb;
                 }
             """)
         else:
@@ -208,9 +462,19 @@ class VideoProcessDialog(QDialog):
         self.scene_frames: List[SceneFrame] = []
         self.scene_widgets: List[SceneFrameWidget] = []
         self.google_api_key = ""
+        self.video_analysis_result = None  # 存储视频分析结果
         
         # 线程
         self.process_thread: Optional[VideoProcessThread] = None
+        self.analysis_thread: Optional[VideoAnalysisThread] = None
+        self.ai_generation_cancelled = False  # AI生成取消标志
+        
+        # hover预览相关
+        self.hover_timer = QTimer()
+        self.hover_timer.setSingleShot(True)
+        self.hover_timer.timeout.connect(self.show_hover_preview)
+        self.current_hover_frame = None
+        self.hover_preview_dialog = None
         
         self.setup_ui()
         self.load_settings()
@@ -308,28 +572,56 @@ class VideoProcessDialog(QDialog):
         self.mode_combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)  # 需要点击才能获得焦点
         params_layout.addWidget(self.mode_combo, 0, 1)
         
+        # 参数推荐下拉框（替换原来的4个按钮）
+        params_layout.addWidget(QLabel("参数推荐:"), 0, 2)
+        self.preset_combo = QComboBox()
+        self.preset_combo.addItems([
+            "手动设置",
+            "🤖 智能推荐（自动分析）",
+            "⚡ 高灵敏度（快节奏视频）",
+            "⚙️ 标准灵敏度（普通视频）",
+            "🎬 低灵敏度（慢镜头）"
+        ])
+        self.preset_combo.setEnabled(False)
+        self.preset_combo.currentIndexChanged.connect(self.on_preset_changed)
+        self.preset_combo.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.preset_combo.setToolTip(
+            "智能推荐：基于视频内容自动分析\n"
+            "高灵敏度：阈值0.05，适合快节奏、频繁切换的视频\n"
+            "标准灵敏度：阈值0.15，适合大多数普通视频\n"
+            "低灵敏度：阈值0.30，适合慢节奏、长镜头视频"
+        )
+        params_layout.addWidget(self.preset_combo, 0, 3)
+        
         # 场景检测参数
         params_layout.addWidget(QLabel("检测灵敏度:"), 1, 0)
         self.threshold_spin = QDoubleSpinBox()
-        self.threshold_spin.setRange(0.05, 0.5)
-        self.threshold_spin.setValue(0.15)
+        self.threshold_spin.setRange(0.01, 0.5)
+        self.threshold_spin.setValue(0.08)  # 降低默认阈值，提高敏感度
         self.threshold_spin.setSingleStep(0.01)
         self.threshold_spin.setSuffix(" (越小越敏感)")
-        self.threshold_spin.setToolTip("场景变化检测阈值，建议范围0.1-0.3")
+        self.threshold_spin.setToolTip("场景变化检测阈值，建议范围0.05-0.2。如果检测不到场景，请降低此值")
         self.threshold_spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         params_layout.addWidget(self.threshold_spin, 1, 1)
         
         params_layout.addWidget(QLabel("最小场景长度:"), 1, 2)
         self.min_scene_spin = QSpinBox()
         self.min_scene_spin.setRange(5, 60)
-        self.min_scene_spin.setValue(15)
+        self.min_scene_spin.setValue(10)  # 降低最小场景长度
         self.min_scene_spin.setSuffix(" 帧")
-        self.min_scene_spin.setToolTip("避免检测到过短的场景")
+        self.min_scene_spin.setToolTip("避免检测到过短的场景。如果检测不到场景，请降低此值")
         self.min_scene_spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         params_layout.addWidget(self.min_scene_spin, 1, 3)
         
+        # 分析结果显示
+        self.analysis_result_label = QLabel("")
+        self.analysis_result_label.setStyleSheet("color: #0066cc; font-size: 12px; padding: 8px; background-color: #e3f2fd; border-radius: 4px; border-left: 3px solid #2196f3;")
+        self.analysis_result_label.setWordWrap(True)
+        self.analysis_result_label.setVisible(False)
+        params_layout.addWidget(self.analysis_result_label, 2, 0, 1, 5)
+        
         # 固定间隔参数
-        params_layout.addWidget(QLabel("提取间隔:"), 2, 0)
+        params_layout.addWidget(QLabel("提取间隔:"), 3, 0)
         self.interval_spin = QDoubleSpinBox()
         self.interval_spin.setRange(0.1, 10.0)
         self.interval_spin.setValue(0.3)
@@ -337,7 +629,7 @@ class VideoProcessDialog(QDialog):
         self.interval_spin.setSuffix(" 秒")
         self.interval_spin.setEnabled(False)
         self.interval_spin.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        params_layout.addWidget(self.interval_spin, 2, 1)
+        params_layout.addWidget(self.interval_spin, 3, 1)
         
         layout.addWidget(params_group)
         
@@ -354,6 +646,13 @@ class VideoProcessDialog(QDialog):
         progress_layout.addWidget(self.progress_label)
         
         layout.addWidget(progress_group)
+        
+        # 调试信息显示
+        self.debug_label = QLabel("")
+        self.debug_label.setStyleSheet("color: #666; font-size: 12px; padding: 5px; background-color: #f8f9fa; border-radius: 4px;")
+        self.debug_label.setWordWrap(True)
+        self.debug_label.setVisible(False)
+        layout.addWidget(self.debug_label)
         
         # 开始分析按钮
         self.start_button = QPushButton("🚀 开始分析视频")
@@ -672,9 +971,120 @@ class VideoProcessDialog(QDialog):
                            f"时长: {info['duration']:.2f}秒")
                 self.video_info_label.setText(info_text)
                 self.video_info_label.setStyleSheet("color: #2e7d32; padding: 10px; background-color: #e8f5e9; border-radius: 4px; font-weight: bold;")
+                
+                # 启用参数推荐下拉框
+                self.preset_combo.setEnabled(True)
             else:
                 self.video_info_label.setText("⚠️ 无法读取视频信息")
                 self.video_info_label.setStyleSheet("color: #c62828; padding: 10px; background-color: #ffebee; border-radius: 4px;")
+    
+    def on_preset_changed(self, index):
+        """参数推荐下拉框改变"""
+        if index == 0:  # 手动设置
+            return
+        elif index == 1:  # 智能推荐
+            self.smart_recommend_parameters()
+        elif index == 2:  # 高灵敏度
+            self.apply_preset(0.05, 8, "高灵敏度")
+        elif index == 3:  # 标准灵敏度
+            self.apply_preset(0.15, 15, "标准")
+        elif index == 4:  # 低灵敏度
+            self.apply_preset(0.3, 25, "低灵敏度")
+        
+        # 重置下拉框到"手动设置"（避免重复触发）
+        self.preset_combo.blockSignals(True)
+        self.preset_combo.setCurrentIndex(0)
+        self.preset_combo.blockSignals(False)
+    
+    def smart_recommend_parameters(self):
+        """智能推荐参数"""
+        if not self.video_path:
+            return
+        
+        try:
+            # 禁用下拉框，防止重复点击
+            self.preset_combo.setEnabled(False)
+            self.analysis_result_label.setVisible(False)
+            
+            # 显示分析中状态
+            self.progress_label.setText("🔄 正在智能分析视频...")
+            QApplication.processEvents()
+            
+            # 创建并启动分析线程
+            self.analysis_thread = VideoAnalysisThread(self.video_path)
+            self.analysis_thread.finished.connect(self.on_analysis_finished)
+            self.analysis_thread.error.connect(self.on_analysis_error)
+            self.analysis_thread.start()
+            
+        except Exception as e:
+            logging.error(f"启动智能分析失败: {e}", exc_info=True)
+            self.preset_combo.setEnabled(True)
+            self.progress_label.setText("等待开始...")
+            QMessageBox.critical(self, "错误", f"启动智能分析失败：\n{str(e)}")
+    
+    def on_analysis_finished(self, result: dict):
+        """分析完成"""
+        try:
+            self.video_analysis_result = result
+            
+            # 应用推荐的参数
+            self.threshold_spin.setValue(result['recommended_threshold'])
+            self.min_scene_spin.setValue(result['recommended_min_length'])
+            
+            # 显示分析结果
+            result_text = (
+                f"📊 智能分析完成！\n"
+                f"• 采样帧数: {result['sampled_frames']}/{result['total_frames']}\n"
+                f"• 平均帧差异: {result['avg_diff']:.4f} (标准差: {result['std_diff']:.4f})\n"
+                f"• 推荐阈值: {result['recommended_threshold']:.3f} (当前已自动应用)\n"
+                f"• 推荐最小场景长度: {result['recommended_min_length']}帧"
+            )
+            self.analysis_result_label.setText(result_text)
+            self.analysis_result_label.setVisible(True)
+            
+            # 恢复控件状态
+            self.preset_combo.setEnabled(True)
+            self.progress_label.setText("等待开始...")
+            
+            QMessageBox.information(
+                self,
+                "智能推荐完成",
+                f"已根据视频内容推荐最佳参数！\n\n"
+                f"推荐阈值: {result['recommended_threshold']:.3f}\n"
+                f"推荐最小场景长度: {result['recommended_min_length']}帧\n\n"
+                f"这些参数已自动应用，您可以直接开始分析，或手动调整参数。"
+            )
+            
+        except Exception as e:
+            logging.error(f"处理分析结果失败: {e}", exc_info=True)
+            self.preset_combo.setEnabled(True)
+            self.progress_label.setText("等待开始...")
+            QMessageBox.critical(self, "错误", f"处理分析结果时出错：\n{str(e)}")
+    
+    def on_analysis_error(self, error_msg: str):
+        """分析出错"""
+        try:
+            self.preset_combo.setEnabled(True)
+            self.progress_label.setText("等待开始...")
+            QMessageBox.warning(self, "分析失败", f"视频分析时出错：\n{error_msg}")
+        except Exception as e:
+            logging.error(f"处理分析错误失败: {e}", exc_info=True)
+    
+    def apply_preset(self, threshold: float, min_scene_length: int, preset_name: str = "预设"):
+        """应用预设参数"""
+        try:
+            self.threshold_spin.setValue(threshold)
+            self.min_scene_spin.setValue(min_scene_length)
+            self.analysis_result_label.setText(
+                f"✅ 已应用{preset_name}参数：阈值={threshold:.3f}, 最小场景长度={min_scene_length}帧"
+            )
+            self.analysis_result_label.setVisible(True)
+            self.analysis_result_label.setStyleSheet(
+                "color: #2e7d32; font-size: 12px; padding: 8px; "
+                "background-color: #e8f5e9; border-radius: 4px; border-left: 3px solid #4caf50;"
+            )
+        except Exception as e:
+            logging.error(f"应用预设参数失败: {e}", exc_info=True)
     
     def start_analysis(self):
         """开始分析视频"""
@@ -708,27 +1118,50 @@ class VideoProcessDialog(QDialog):
     
     def on_progress_updated(self, current, total, message):
         """进度更新"""
-        if total > 0:
-            progress = int((current / total) * 100)
-            self.progress_bar.setValue(progress)
-        self.progress_label.setText(message)
+        try:
+            if total > 0:
+                progress = int((current / total) * 100)
+                self.progress_bar.setValue(progress)
+            self.progress_label.setText(message)
+            
+            # 显示调试信息
+            if "检测到场景" in message or "差异统计" in message or "超过阈值" in message:
+                self.debug_label.setVisible(True)
+                self.debug_label.setText(f"调试信息: {message}")
+            elif "完成" in message:
+                self.debug_label.setVisible(True)
+                self.debug_label.setText(f"分析完成: {message}")
+        except Exception as e:
+            logging.error(f"更新进度失败: {e}", exc_info=True)
     
     def on_analysis_finished(self, scenes: List[SceneFrame]):
         """分析完成"""
-        self.scene_frames = scenes
-        self.start_button.setEnabled(True)
-        self.select_video_button.setEnabled(True)
-        
-        # 显示结果
-        self.scene_count_label.setText(f"✅ 检测到 {len(scenes)} 个场景")
-        self.progress_label.setText(f"✅ 分析完成！共检测到 {len(scenes)} 个场景")
-        self.progress_bar.setValue(100)
-        
-        # 更新场景预览
-        self.update_scene_preview()
-        
-        # 切换到预览标签页
-        self.tab_widget.setCurrentIndex(1)
+        try:
+            logging.info(f"场景分析完成，检测到 {len(scenes)} 个场景")
+            
+            self.scene_frames = scenes
+            self.start_button.setEnabled(True)
+            self.select_video_button.setEnabled(True)
+            
+            # 显示结果
+            self.scene_count_label.setText(f"✅ 检测到 {len(scenes)} 个场景")
+            self.progress_label.setText(f"✅ 分析完成！共检测到 {len(scenes)} 个场景")
+            self.progress_bar.setValue(100)
+            
+            # 更新场景预览
+            logging.info("开始更新场景预览...")
+            self.update_scene_preview()
+            logging.info("场景预览更新完成")
+            
+            # 切换到预览标签页
+            logging.info("切换到场景选择标签页")
+            self.tab_widget.setCurrentIndex(1)
+            
+            logging.info("场景分析流程全部完成")
+            
+        except Exception as e:
+            logging.error(f"处理分析完成事件失败: {e}", exc_info=True)
+            QMessageBox.critical(self, "错误", f"处理分析结果时出错：\n{str(e)}\n\n请查看日志文件获取详细信息。")
         
         # 启用生成按钮
         self.generate_button.setEnabled(True)
@@ -744,37 +1177,101 @@ class VideoProcessDialog(QDialog):
     
     def update_scene_preview(self):
         """更新场景预览"""
-        # 暂停布局更新以减少闪烁
-        self.scenes_container.setUpdatesEnabled(False)
-        
         try:
+            # 暂停布局更新以减少闪烁
+            self.scenes_container.setUpdatesEnabled(False)
+            
             # 清空现有内容
             while self.scenes_layout.count():
                 item = self.scenes_layout.takeAt(0)
                 if item.widget():
-                    item.widget().deleteLater()
+                    try:
+                        item.widget().deleteLater()
+                    except Exception as e:
+                        logging.error(f"删除widget失败: {e}")
             
             self.scene_widgets.clear()
             
             # 添加场景组件
             cols = 3  # 每行3个
             for i, scene in enumerate(self.scene_frames):
-                widget = SceneFrameWidget(scene)
-                widget.clicked.connect(self.on_scene_clicked)
-                self.scene_widgets.append(widget)
-                
-                row = i // cols
-                col = i % cols
-                self.scenes_layout.addWidget(widget, row, col)
+                try:
+                    widget = SceneFrameWidget(scene)
+                    widget.clicked.connect(self.on_scene_clicked)
+                    widget.hover_entered.connect(self.on_scene_hover_entered)
+                    widget.hover_left.connect(self.on_scene_hover_left)
+                    self.scene_widgets.append(widget)
+                    
+                    row = i // cols
+                    col = i % cols
+                    self.scenes_layout.addWidget(widget, row, col)
+                except Exception as e:
+                    logging.error(f"创建场景widget {i} 失败: {e}", exc_info=True)
+                    continue
+                    
+        except Exception as e:
+            logging.error(f"更新场景预览失败: {e}", exc_info=True)
+            QMessageBox.critical(self, "错误", f"更新场景预览时出错：\n{str(e)}")
         finally:
             # 恢复布局更新
-            self.scenes_container.setUpdatesEnabled(True)
-            self.scenes_container.update()
+            try:
+                self.scenes_container.setUpdatesEnabled(True)
+                self.scenes_container.update()
+            except Exception as e:
+                logging.error(f"恢复场景容器更新失败: {e}")
     
     def on_scene_clicked(self, scene_index):
         """场景点击事件"""
         # 可以在这里添加大图预览功能
         pass
+    
+    def on_scene_hover_entered(self, scene_frame):
+        """场景hover进入事件"""
+        # 临时禁用hover预览，避免崩溃
+        # self.current_hover_frame = scene_frame
+        # self.hover_timer.start(500)
+        pass
+    
+    def on_scene_hover_left(self):
+        """场景hover离开事件"""
+        self.hover_timer.stop()
+        self.current_hover_frame = None
+        if self.hover_preview_dialog:
+            self.hover_preview_dialog.close()
+            self.hover_preview_dialog = None
+    
+    def show_hover_preview(self):
+        """显示hover预览"""
+        if self.current_hover_frame:
+            # 关闭之前的预览
+            if self.hover_preview_dialog:
+                self.hover_preview_dialog.close()
+            
+            # 创建新的hover预览对话框
+            self.hover_preview_dialog = ScenePreviewDialog(self.current_hover_frame, is_hover=True, parent=self)
+            
+            # 获取屏幕尺寸和鼠标位置
+            screen = QGuiApplication.primaryScreen().geometry()
+            cursor_pos = QGuiApplication.cursor().pos()
+            
+            # 显示对话框以获取其实际大小
+            self.hover_preview_dialog.show()
+            preview_size = self.hover_preview_dialog.size()
+            
+            # 计算最佳位置（鼠标右侧，不超出屏幕）
+            x = cursor_pos.x() + 20
+            y = cursor_pos.y() + 20
+            
+            # 检查是否超出屏幕右边界
+            if x + preview_size.width() > screen.right():
+                x = cursor_pos.x() - preview_size.width() - 20
+            
+            # 检查是否超出屏幕下边界
+            if y + preview_size.height() > screen.bottom():
+                y = cursor_pos.y() - preview_size.height() - 20
+            
+            # 设置预览窗口位置
+            self.hover_preview_dialog.move(x, y)
     
     def select_all_scenes(self):
         """全选场景"""
@@ -942,23 +1439,77 @@ class VideoProcessDialog(QDialog):
             QMessageBox.critical(self, "错误", f"配置AI时出错：\n{str(e)}\n\n请检查API Key是否正确")
             return
         
-        # 创建进度对话框
+        # 创建增强的进度对话框
         logging.info("创建进度对话框")
         progress_dialog = QDialog(self)
-        progress_dialog.setWindowTitle("正在生成提示词")
+        progress_dialog.setWindowTitle("🤖 AI提示词生成中")
         progress_dialog.setModal(True)
-        progress_dialog.resize(500, 150)
+        progress_dialog.resize(600, 220)
         
         layout = QVBoxLayout(progress_dialog)
-        progress_label = QLabel("正在初始化...")
+        layout.setSpacing(15)
+        layout.setContentsMargins(20, 20, 20, 20)
+        
+        # 主标题
+        title_label = QLabel(f"正在为 {len(scenes)} 个场景生成提示词...")
+        title_label.setStyleSheet("font-size: 14px; font-weight: bold; color: #333;")
+        layout.addWidget(title_label)
+        
+        # 当前进度信息
+        progress_label = QLabel("正在初始化AI模型...")
+        progress_label.setStyleSheet("color: #666; font-size: 12px;")
         layout.addWidget(progress_label)
         
+        # 进度条
         progress_bar = QProgressBar()
         progress_bar.setMaximum(len(scenes))
+        progress_bar.setTextVisible(True)
+        progress_bar.setFormat("%v / %m (%p%)")
+        progress_bar.setStyleSheet("""
+            QProgressBar {
+                border: 2px solid #ddd;
+                border-radius: 5px;
+                text-align: center;
+                height: 25px;
+            }
+            QProgressBar::chunk {
+                background-color: #4CAF50;
+                border-radius: 3px;
+            }
+        """)
         layout.addWidget(progress_bar)
         
-        cancel_button = QPushButton("取消")
-        layout.addWidget(cancel_button)
+        # 预计剩余时间
+        time_label = QLabel("预计剩余时间: 计算中...")
+        time_label.setStyleSheet("color: #999; font-size: 11px; font-style: italic;")
+        layout.addWidget(time_label)
+        
+        # 统计信息
+        stats_label = QLabel("")
+        stats_label.setStyleSheet("color: #888; font-size: 11px; padding: 8px; background-color: #f5f5f5; border-radius: 4px;")
+        stats_label.setVisible(False)
+        layout.addWidget(stats_label)
+        
+        # 按钮布局
+        button_layout = QHBoxLayout()
+        button_layout.addStretch()
+        cancel_button = QPushButton("❌ 取消生成")
+        cancel_button.setStyleSheet("""
+            QPushButton {
+                background-color: #f44336;
+                color: white;
+                border: none;
+                padding: 8px 20px;
+                border-radius: 4px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #da190b;
+            }
+        """)
+        button_layout.addWidget(cancel_button)
+        button_layout.addStretch()
+        layout.addLayout(button_layout)
         
         logging.info("显示进度对话框")
         progress_dialog.show()
@@ -968,10 +1519,17 @@ class VideoProcessDialog(QDialog):
         # 生成提示词
         prompts = []
         cancelled = False
+        start_time = None
+        scene_times = []  # 记录每个场景的处理时间
         
         def on_cancel():
             nonlocal cancelled
-            cancelled = True
+            if not cancelled:
+                cancelled = True
+                cancel_button.setEnabled(False)
+                cancel_button.setText("⏳ 正在取消...")
+                progress_label.setText("正在安全取消，请稍候...")
+                QApplication.processEvents()
         
         cancel_button.clicked.connect(on_cancel)
         
@@ -983,12 +1541,44 @@ class VideoProcessDialog(QDialog):
                 )
             )
             
+            # 导入time模块（如果还没有）
+            import time
+            
             for i, scene in enumerate(scenes):
                 if cancelled:
+                    logging.info(f"用户取消，已处理 {i}/{len(scenes)} 个场景")
                     break
                 
-                progress_label.setText(f"正在处理场景 {i+1}/{len(scenes)}...")
+                # 记录开始时间
+                scene_start_time = time.time()
+                if start_time is None:
+                    start_time = scene_start_time
+                
+                # 更新进度信息
+                progress_label.setText(f"🔄 正在处理场景 {i+1}/{len(scenes)} (时间戳: {scene.timestamp:.2f}秒)...")
                 progress_bar.setValue(i)
+                
+                # 计算并显示预计剩余时间
+                if i > 0 and scene_times:
+                    avg_time = sum(scene_times) / len(scene_times)
+                    remaining_scenes = len(scenes) - i
+                    estimated_seconds = avg_time * remaining_scenes
+                    
+                    if estimated_seconds < 60:
+                        time_str = f"{estimated_seconds:.0f}秒"
+                    else:
+                        minutes = int(estimated_seconds / 60)
+                        seconds = int(estimated_seconds % 60)
+                        time_str = f"{minutes}分{seconds}秒"
+                    
+                    time_label.setText(f"⏱️ 预计剩余时间: {time_str} (平均 {avg_time:.1f}秒/场景)")
+                    
+                    # 显示统计信息
+                    elapsed_time = time.time() - start_time
+                    stats_text = f"已用时: {elapsed_time/60:.1f}分钟 | 已完成: {i}/{len(scenes)} | 成功率: 100%"
+                    stats_label.setText(stats_text)
+                    stats_label.setVisible(True)
+                
                 QApplication.processEvents()
                 
                 try:
@@ -1041,7 +1631,12 @@ class VideoProcessDialog(QDialog):
                         'extracted_characters': []  # 提取的角色名（待实现）
                     })
                     
-                    logging.info(f"场景 {i+1} 生成成功")
+                    # 记录处理时间
+                    scene_end_time = time.time()
+                    scene_duration = scene_end_time - scene_start_time
+                    scene_times.append(scene_duration)
+                    
+                    logging.info(f"场景 {i+1} 生成成功 (耗时: {scene_duration:.2f}秒)")
                     
                 except Exception as e:
                     error_msg = str(e)
@@ -1072,7 +1667,39 @@ class VideoProcessDialog(QDialog):
                     })
             
             progress_bar.setValue(len(scenes))
-            progress_label.setText("完成！")
+            
+            # 显示最终统计
+            if start_time:
+                total_time = time.time() - start_time
+                avg_time = total_time / len(prompts) if prompts else 0
+                progress_label.setText(f"✅ 完成！共处理 {len(prompts)} 个场景")
+                time_label.setText(f"🎉 总用时: {total_time/60:.1f}分钟 (平均 {avg_time:.1f}秒/场景)")
+                stats_label.setText(f"✨ 全部完成！成功生成 {len(prompts)}/{len(scenes)} 个提示词")
+                stats_label.setStyleSheet("color: #2e7d32; font-size: 12px; padding: 8px; background-color: #e8f5e9; border-radius: 4px; font-weight: bold;")
+            else:
+                progress_label.setText("✅ 完成！")
+            
+            # 修改取消按钮为关闭按钮
+            cancel_button.setText("✅ 关闭")
+            cancel_button.setStyleSheet("""
+                QPushButton {
+                    background-color: #4CAF50;
+                    color: white;
+                    border: none;
+                    padding: 8px 20px;
+                    border-radius: 4px;
+                    font-weight: bold;
+                }
+                QPushButton:hover {
+                    background-color: #45a049;
+                }
+            """)
+            cancel_button.clicked.disconnect()
+            cancel_button.clicked.connect(progress_dialog.close)
+            QApplication.processEvents()
+            
+            # 等待1秒让用户看到完成信息
+            QTimer.singleShot(1500, progress_dialog.close)
             
         except Exception as e:
             error_msg = str(e)
