@@ -31,6 +31,41 @@ except ImportError:
     VIDEO_PROCESSOR_AVAILABLE = False
     logging.warning("视频处理模块未正确安装，视频处理功能将不可用")
 
+# 导入缩略图组件
+try:
+    from thumbnail_widgets import ThumbnailLabel, ThumbnailWidget, load_thumbnail_from_cv2
+    THUMBNAIL_WIDGETS_AVAILABLE = True
+except ImportError:
+    logging.warning("缩略图组件模块未找到，原始图片显示功能受限")
+    THUMBNAIL_WIDGETS_AVAILABLE = False
+
+# 导入参考图管理对话框
+try:
+    from reference_dialog import ReferenceImagesDialog
+    REFERENCE_DIALOG_AVAILABLE = True
+except ImportError:
+    logging.warning("参考图管理对话框未找到，参考图功能受限")
+    REFERENCE_DIALOG_AVAILABLE = False
+
+# 导入角色库管理
+try:
+    from character_manager_dialog import CharacterManagerDialog
+    from character_library import get_character_library
+    CHARACTER_LIBRARY_AVAILABLE = True
+except ImportError:
+    logging.warning("角色库管理模块未找到，角色库功能受限")
+    CHARACTER_LIBRARY_AVAILABLE = False
+
+# 导入智能匹配模块
+try:
+    from character_matcher import SmartMatcher
+    from match_result_dialog import MatchResultDialog
+    from batch_match_dialog import BatchMatchDialog
+    SMART_MATCHER_AVAILABLE = True
+except ImportError:
+    logging.warning("智能匹配模块未找到，自动匹配功能受限")
+    SMART_MATCHER_AVAILABLE = False
+
 # 导入声音播放模块
 try:
     import winsound  # Windows系统声音
@@ -2524,6 +2559,22 @@ class MainWindow(QMainWindow):
             self.video_button.clicked.connect(self.open_video_processor)
             toolbar_layout.addWidget(self.video_button)
         
+        # 角色库管理按钮
+        if CHARACTER_LIBRARY_AVAILABLE:
+            self.character_button = QPushButton("📚 角色库")
+            self.character_button.setStyleSheet("""
+                QPushButton {
+                    background-color: #ff9800;
+                    font-size: 14px;
+                    padding: 10px 20px;
+                }
+                QPushButton:hover {
+                    background-color: #f57c00;
+                }
+            """)
+            self.character_button.clicked.connect(self.open_character_manager)
+            toolbar_layout.addWidget(self.character_button)
+        
         self.settings_button = QPushButton("⚙️ 设置中心")
         self.settings_button.setStyleSheet("""
             QPushButton {
@@ -2562,6 +2613,26 @@ class MainWindow(QMainWindow):
         self.add_prompt_button = QPushButton("➕ 添加提示词")
         self.add_prompt_button.clicked.connect(self.add_prompt)
         button_layout.addWidget(self.add_prompt_button)
+        
+        # 批量自动匹配按钮（新增）
+        if SMART_MATCHER_AVAILABLE and CHARACTER_LIBRARY_AVAILABLE:
+            self.batch_match_button = QPushButton("🔍 批量自动匹配")
+            self.batch_match_button.setStyleSheet("""
+                QPushButton {
+                    background-color: #ff9800;
+                    color: white;
+                    padding: 8px 16px;
+                    font-weight: bold;
+                    border: none;
+                    border-radius: 4px;
+                }
+                QPushButton:hover {
+                    background-color: #f57c00;
+                }
+            """)
+            self.batch_match_button.setToolTip("对所有提示词进行批量智能匹配\n自动填充参考图")
+            self.batch_match_button.clicked.connect(self.batch_auto_match)
+            button_layout.addWidget(self.batch_match_button)
         
         self.delete_prompt_button = QPushButton("🗑️ 删除选中")
         self.delete_prompt_button.clicked.connect(self.delete_selected_prompts)
@@ -2621,10 +2692,17 @@ class MainWindow(QMainWindow):
         
         layout.addLayout(button_layout)
         
-        # 提示词表格
+        # 提示词表格（重构为6列）
         self.prompt_table = QTableWidget()
-        self.prompt_table.setColumnCount(4)
-        self.prompt_table.setHorizontalHeaderLabels(["编号", "提示词", "状态", "生成图片"])
+        self.prompt_table.setColumnCount(6)
+        self.prompt_table.setHorizontalHeaderLabels([
+            "组编号",      # 列0: G1, G2, G3...
+            "原始图片",    # 列1: 视频首帧缩略图
+            "首帧提示词",  # 列2: AI生成的提示词
+            "参考图",      # 列3: 1-3张角色参考图
+            "状态",        # 列4: 待处理/成功/失败
+            "生成图片"     # 列5: 最终生成的图片
+        ])
         
         # 设置表格属性
         self.prompt_table.setAlternatingRowColors(False)  # 禁用斑马纹，全部白色背景
@@ -2633,18 +2711,23 @@ class MainWindow(QMainWindow):
         self.prompt_table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed)
         
         # 设置表格图标尺寸（重要：这决定了缩略图在表格中的显示大小）
-        self.prompt_table.setIconSize(QSize(180, 180))
+        self.prompt_table.setIconSize(QSize(120, 90))  # 调整为更合适的缩略图大小
         
         # 设置列宽
         header = self.prompt_table.horizontalHeader()
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)  # 编号列固定宽度
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)  # 提示词列自适应
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)  # 状态列固定宽度
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)  # 图片列固定宽度
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)   # 组编号列固定
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)   # 原始图片列固定
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch) # 提示词列自适应
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)   # 参考图列固定
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)   # 状态列固定
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)   # 生成图片列固定
         
-        self.prompt_table.setColumnWidth(0, 80)   # 编号列
-        self.prompt_table.setColumnWidth(2, 120)  # 状态列
-        self.prompt_table.setColumnWidth(3, 220)  # 图片列（增加宽度以容纳180px缩略图）
+        self.prompt_table.setColumnWidth(0, 80)    # 组编号列
+        self.prompt_table.setColumnWidth(1, 140)   # 原始图片列（120px图片+边距）
+        # 列2（提示词）自适应
+        self.prompt_table.setColumnWidth(3, 400)   # 参考图列（3张缩略图+按钮）
+        self.prompt_table.setColumnWidth(4, 100)   # 状态列
+        self.prompt_table.setColumnWidth(5, 140)   # 生成图片列
         
         # 设置行高自适应内容
         self.prompt_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
@@ -2769,6 +2852,28 @@ class MainWindow(QMainWindow):
                 f"打开视频处理对话框失败：\n{str(e)}"
             )
     
+    def open_character_manager(self):
+        """打开角色库管理对话框"""
+        if not CHARACTER_LIBRARY_AVAILABLE:
+            QMessageBox.warning(
+                self,
+                "功能不可用",
+                "角色库管理功能需要安装额外的依赖包。\n\n"
+                "请确保 character_library.py 和 character_manager_dialog.py 文件存在"
+            )
+            return
+        
+        try:
+            dialog = CharacterManagerDialog(self)
+            dialog.exec()
+        except Exception as e:
+            logging.error(f"打开角色库管理对话框失败: {e}", exc_info=True)
+            QMessageBox.critical(
+                self,
+                "错误",
+                f"打开角色库管理对话框失败：\n{str(e)}"
+            )
+    
     def import_prompts_from_video(self, prompts_data):
         """从视频处理导入提示词
         
@@ -2804,22 +2909,27 @@ class MainWindow(QMainWindow):
                 self.generated_images.clear()
                 logging.info("已清空现有提示词")
             
-            # 计算起始编号
-            start_number = len(self.prompt_table_data) + 1
+            # 计算起始组号
+            start_group_number = len(self.prompt_table_data) + 1
             
-            # 导入新提示词
+            # 导入新提示词（支持新的数据结构）
             for i, prompt_item in enumerate(prompts_data):
                 try:
-                    new_number = start_number + i
+                    group_num = start_group_number + i
                     new_item = {
-                        'number': new_number,
+                        'group_number': f"G{group_num}",           # 新增：组编号
+                        'number': str(group_num),                   # 保留：向后兼容
                         'prompt': prompt_item.get('prompt', ''),
                         'status': '待处理',
                         'image_url': '',
-                        'error_msg': ''
+                        'error_msg': '',
+                        'original_image': prompt_item.get('original_image'),  # 新增：原始图片
+                        'reference_images': prompt_item.get('reference_images', []),  # 新增：参考图
+                        'extracted_characters': prompt_item.get('extracted_characters', [])  # 新增：提取的角色名
                     }
                     self.prompt_table_data.append(new_item)
-                    self.prompt_numbers[new_item['prompt']] = new_number
+                    self.prompt_numbers[new_item['prompt']] = str(group_num)
+                    logging.info(f"导入组 {new_item['group_number']}: {len(new_item.get('reference_images', []))} 张参考图")
                 except Exception as e:
                     logging.error(f"导入第 {i+1} 条提示词失败: {e}", exc_info=True)
                     continue
@@ -3122,38 +3232,134 @@ class MainWindow(QMainWindow):
     
 
     def refresh_prompt_table(self):
-        """刷新提示词表格显示"""
+        """刷新提示词表格显示（支持新的6列结构）"""
         self.prompt_table.setRowCount(len(self.prompt_table_data))
         
         for row, data in enumerate(self.prompt_table_data):
-            # 编号列
-            number_item = QTableWidgetItem(data['number'])
-            self.prompt_table.setItem(row, 0, number_item)
+            # 确保数据结构完整（向后兼容）
+            if 'group_number' not in data:
+                data['group_number'] = f"G{row + 1}"
+            if 'original_image' not in data:
+                data['original_image'] = None
+            if 'reference_images' not in data:
+                data['reference_images'] = []
             
-            # 提示词列
+            # 列0: 组编号
+            group_number_item = QTableWidgetItem(data['group_number'])
+            group_number_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.prompt_table.setItem(row, 0, group_number_item)
+            
+            # 列1: 原始图片（视频首帧）
+            if THUMBNAIL_WIDGETS_AVAILABLE and data.get('original_image'):
+                # 使用缩略图组件显示实际图片
+                thumbnail = ThumbnailLabel(data['original_image'], size=(120, 90))
+                thumbnail.clicked.connect(lambda checked=False, r=row: self.show_original_image(r))
+                
+                # 创建容器居中显示
+                container = QWidget()
+                layout = QHBoxLayout(container)
+                layout.setContentsMargins(5, 5, 5, 5)
+                layout.addWidget(thumbnail)
+                layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                
+                self.prompt_table.setCellWidget(row, 1, container)
+            else:
+                # 降级显示：使用文本
+                original_img_item = QTableWidgetItem()
+                original_img_item.setFlags(original_img_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                original_img_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if data.get('original_image'):
+                    original_img_item.setText("[首帧]")
+                    original_img_item.setToolTip("视频首帧图片\n点击查看大图")
+                else:
+                    original_img_item.setText("-")
+                    original_img_item.setForeground(QColor("#999"))
+                self.prompt_table.setItem(row, 1, original_img_item)
+            
+            # 列2: 首帧提示词
             prompt_item = QTableWidgetItem(data['prompt'])
-            prompt_item.setToolTip("双击此处编辑提示词")  # 提示用户双击编辑
-            # 设置为不可编辑，只能通过双击对话框编辑
+            prompt_item.setToolTip("双击此处编辑提示词")
             prompt_item.setFlags(prompt_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            # 设置文本对齐方式，支持换行
             prompt_item.setTextAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-            self.prompt_table.setItem(row, 1, prompt_item)
+            self.prompt_table.setItem(row, 2, prompt_item)
+            
+            # 列3: 参考图（1-3张）
+            ref_images = data.get('reference_images', [])
+            ref_count = len(ref_images)
+            
+            # 创建参考图容器（总是使用Widget，包含缩略图和按钮）
+            ref_container = QWidget()
+            ref_layout = QHBoxLayout(ref_container)
+            ref_layout.setContentsMargins(5, 5, 5, 5)
+            ref_layout.setSpacing(5)
+            
+            if THUMBNAIL_WIDGETS_AVAILABLE and ref_count > 0:
+                # 显示最多3张缩略图
+                for i, img_path in enumerate(ref_images[:3]):
+                    thumbnail = ThumbnailLabel(img_path, size=(80, 80))
+                    thumbnail.clicked.connect(lambda checked=False, r=row: self.manage_reference_images(r))
+                    ref_layout.addWidget(thumbnail)
+            
+            # 智能匹配按钮（总是显示）
+            if SMART_MATCHER_AVAILABLE and CHARACTER_LIBRARY_AVAILABLE:
+                match_btn = QPushButton("🔍\n自动匹配")
+                match_btn.setFixedSize(80, 80)
+                match_btn.setStyleSheet("""
+                    QPushButton {
+                        background-color: #fff3e0;
+                        border: 2px solid #ff9800;
+                        border-radius: 4px;
+                        color: #ff9800;
+                        font-size: 11px;
+                        font-weight: bold;
+                    }
+                    QPushButton:hover {
+                        background-color: #ffe0b2;
+                        border-color: #f57c00;
+                        color: #f57c00;
+                    }
+                """)
+                match_btn.setToolTip("智能匹配角色参考图\n自动从角色库搜索匹配")
+                match_btn.clicked.connect(lambda checked=False, r=row: self.auto_match_characters(r))
+                ref_layout.addWidget(match_btn)
+            
+            # 手动添加按钮（如果未满3张）
+            if ref_count < 3:
+                add_more_btn = QPushButton("+\n添加")
+                add_more_btn.setFixedSize(80, 80)
+                add_more_btn.setStyleSheet("""
+                    QPushButton {
+                        background-color: #e3f2fd;
+                        border: 2px dashed #1976d2;
+                        border-radius: 4px;
+                        color: #1976d2;
+                        font-size: 12px;
+                        font-weight: bold;
+                    }
+                    QPushButton:hover {
+                        background-color: #bbdefb;
+                    }
+                """)
+                add_more_btn.clicked.connect(lambda checked=False, r=row: self.manage_reference_images(r))
+                ref_layout.addWidget(add_more_btn)
+            
+            ref_layout.addStretch()
+            self.prompt_table.setCellWidget(row, 3, ref_container)
             
             # 调整行高以适应内容
             self.prompt_table.resizeRowToContents(row)
             
-            # 状态列
+            # 列4: 状态
             status_item = QTableWidgetItem(data['status'])
-            status_item.setFlags(status_item.flags() & ~Qt.ItemFlag.ItemIsEditable)  # 不可编辑
+            status_item.setFlags(status_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             self.update_status_style(status_item, data['status'])
-            self.prompt_table.setItem(row, 2, status_item)
+            self.prompt_table.setItem(row, 4, status_item)
             
-            # 图片列
+            # 列5: 生成图片
             image_item = QTableWidgetItem()
-            image_item.setFlags(image_item.flags() & ~Qt.ItemFlag.ItemIsEditable)  # 不可编辑
-            # 设置图片居中对齐
+            image_item.setFlags(image_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
             image_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.prompt_table.setItem(row, 3, image_item)
+            self.prompt_table.setItem(row, 5, image_item)
             # 在设置表格项后再更新图片显示，避免覆盖
             self.update_image_display(row, data)
     
@@ -3366,13 +3572,313 @@ class MainWindow(QMainWindow):
                     if len(new_prompt) > 100:  # 长文本时强制刷新
                         self.prompt_table.viewport().update()
     
+    def show_original_image(self, row):
+        """显示原始图片大图预览"""
+        if 0 <= row < len(self.prompt_table_data):
+            data = self.prompt_table_data[row]
+            image_path = data.get('original_image')
+            if image_path:
+                try:
+                    if THUMBNAIL_WIDGETS_AVAILABLE:
+                        from thumbnail_widgets import ImagePreviewDialog
+                        dialog = ImagePreviewDialog(image_path, 
+                                                   title=f"{data.get('group_number', '')} - 原始图片",
+                                                   parent=self)
+                        dialog.exec()
+                    else:
+                        QMessageBox.information(self, "原始图片", 
+                                              f"原始图片路径：\n{image_path}\n\n请安装缩略图组件以查看预览")
+                except Exception as e:
+                    logging.error(f"显示原始图片失败: {e}", exc_info=True)
+                    QMessageBox.critical(self, "错误", f"显示原始图片失败：\n{str(e)}")
+    
+    def batch_auto_match(self):
+        """批量自动匹配所有提示词"""
+        try:
+            # 检查依赖
+            if not SMART_MATCHER_AVAILABLE:
+                QMessageBox.warning(
+                    self,
+                    "功能不可用",
+                    "智能匹配功能需要安装额外组件\n\n请确保 character_matcher.py 和 match_result_dialog.py 文件存在"
+                )
+                return
+            
+            if not CHARACTER_LIBRARY_AVAILABLE:
+                QMessageBox.warning(
+                    self,
+                    "功能不可用",
+                    "智能匹配需要角色库支持\n\n请先创建角色库并添加角色"
+                )
+                return
+            
+            # 检查是否有提示词
+            if not self.prompt_table_data:
+                QMessageBox.information(
+                    self,
+                    "无需匹配",
+                    "当前没有任何提示词需要匹配。"
+                )
+                return
+            
+            # 确认批量匹配
+            reply = QMessageBox.question(
+                self,
+                "确认批量匹配",
+                f"🔍 即将对 {len(self.prompt_table_data)} 个提示词进行批量智能匹配\n\n"
+                f"✅ 将自动提取角色名并匹配参考图\n"
+                f"⚠️ 已有参考图的行将被覆盖\n\n"
+                f"是否继续？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            
+            if reply == QMessageBox.StandardButton.No:
+                return
+            
+            # 创建进度对话框
+            progress_dialog = BatchMatchDialog(len(self.prompt_table_data), self)
+            progress_dialog.show()
+            QApplication.processEvents()
+            
+            # 创建智能匹配器
+            library = get_character_library()
+            matcher = SmartMatcher(library)
+            
+            # 批量匹配
+            for row, data in enumerate(self.prompt_table_data):
+                # 检查是否取消
+                if progress_dialog.is_cancelled():
+                    break
+                
+                group_number = data.get('group_number', f'G{row+1}')
+                prompt_text = data.get('prompt', '')
+                
+                # 跳过无效提示词
+                if not prompt_text or prompt_text.startswith('[生成失败]'):
+                    progress_dialog.update_progress(
+                        row + 1,
+                        skipped=True,
+                        message=f"[{group_number}] ⏭️ 跳过：无效提示词"
+                    )
+                    QApplication.processEvents()
+                    continue
+                
+                try:
+                    # 执行匹配
+                    progress_dialog.add_log(f"[{group_number}] 🔍 正在匹配: {prompt_text[:40]}...")
+                    QApplication.processEvents()
+                    
+                    matches = matcher.match_prompt(prompt_text, max_results=3)
+                    
+                    if not matches:
+                        progress_dialog.update_progress(
+                            row + 1,
+                            failed=True,
+                            message=f"[{group_number}] ❌ 未找到匹配"
+                        )
+                        QApplication.processEvents()
+                        continue
+                    
+                    # 自动选择匹配结果（不显示确认对话框）
+                    image_paths = []
+                    character_names = []
+                    
+                    for character, score, match_type in matches:
+                        if character.image_paths:
+                            image_paths.append(character.image_paths[0])
+                            character_names.append(character.name)
+                            # 更新使用统计
+                            library.increment_character_usage(character.name)
+                        
+                        # 最多3张
+                        if len(image_paths) >= 3:
+                            break
+                    
+                    if image_paths:
+                        # 更新参考图列表
+                        data['reference_images'] = image_paths
+                        
+                        progress_dialog.update_progress(
+                            row + 1,
+                            success=True,
+                            message=f"[{group_number}] ✅ 成功匹配: {', '.join(character_names)} ({len(image_paths)}张)"
+                        )
+                    else:
+                        progress_dialog.update_progress(
+                            row + 1,
+                            failed=True,
+                            message=f"[{group_number}] ❌ 无可用参考图"
+                        )
+                    
+                except Exception as e:
+                    logging.error(f"匹配第{row+1}行失败: {e}", exc_info=True)
+                    progress_dialog.update_progress(
+                        row + 1,
+                        failed=True,
+                        message=f"[{group_number}] ❌ 错误: {str(e)[:50]}"
+                    )
+                
+                QApplication.processEvents()
+            
+            # 刷新表格
+            self.refresh_prompt_table()
+            
+            # 等待用户关闭进度对话框
+            progress_dialog.exec()
+            
+        except Exception as e:
+            logging.error(f"批量自动匹配失败: {e}", exc_info=True)
+            QMessageBox.critical(self, "错误", f"批量自动匹配失败：\n{str(e)}")
+    
+    def auto_match_characters(self, row):
+        """自动匹配角色参考图"""
+        if 0 <= row < len(self.prompt_table_data):
+            data = self.prompt_table_data[row]
+            
+            try:
+                # 检查依赖
+                if not SMART_MATCHER_AVAILABLE:
+                    QMessageBox.warning(
+                        self,
+                        "功能不可用",
+                        "智能匹配功能需要安装额外组件\n\n请确保 character_matcher.py 和 match_result_dialog.py 文件存在"
+                    )
+                    return
+                
+                if not CHARACTER_LIBRARY_AVAILABLE:
+                    QMessageBox.warning(
+                        self,
+                        "功能不可用",
+                        "智能匹配需要角色库支持\n\n请先创建角色库并添加角色"
+                    )
+                    return
+                
+                # 获取提示词
+                prompt_text = data.get('prompt', '')
+                if not prompt_text or prompt_text.startswith('[生成失败]'):
+                    QMessageBox.warning(
+                        self,
+                        "无法匹配",
+                        "当前行没有有效的提示词，无法进行智能匹配。"
+                    )
+                    return
+                
+                # 创建智能匹配器
+                library = get_character_library()
+                matcher = SmartMatcher(library)
+                
+                # 执行匹配
+                logging.info(f"开始智能匹配: 行{row+1}, 提示词: {prompt_text[:50]}...")
+                matches = matcher.match_prompt(prompt_text, max_results=3)
+                
+                if not matches:
+                    QMessageBox.information(
+                        self,
+                        "未找到匹配",
+                        f"😔 未能从提示词中找到匹配的角色\n\n"
+                        f"提示词: {prompt_text[:100]}...\n\n"
+                        f"建议：\n"
+                        f"1. 确保角色库中有相关角色\n"
+                        f"2. 检查提示词中的角色名格式\n"
+                        f"3. 为角色添加别名以提高匹配率"
+                    )
+                    return
+                
+                # 显示匹配结果确认对话框
+                dialog = MatchResultDialog(matches, prompt_text, self)
+                
+                if dialog.exec() == QDialog.DialogCode.Accepted:
+                    # 获取选中的参考图
+                    image_paths = dialog.get_selected_image_paths()
+                    selected_characters = dialog.get_selected_characters()
+                    
+                    if not image_paths:
+                        QMessageBox.warning(
+                            self,
+                            "未选择角色",
+                            "您没有选择任何角色，参考图未更新。"
+                        )
+                        return
+                    
+                    # 更新参考图列表
+                    data['reference_images'] = image_paths
+                    
+                    # 更新角色使用统计
+                    for character in selected_characters:
+                        library.increment_character_usage(character.name)
+                    
+                    logging.info(f"{data.get('group_number')} 自动匹配成功: {len(image_paths)} 张参考图")
+                    
+                    # 刷新表格显示
+                    self.refresh_prompt_table()
+                    
+                    # 提示用户
+                    char_names = [c.name for c in selected_characters]
+                    QMessageBox.information(
+                        self,
+                        "匹配成功",
+                        f"✅ 智能匹配完成！\n\n"
+                        f"匹配到的角色: {', '.join(char_names)}\n"
+                        f"已添加 {len(image_paths)} 张参考图"
+                    )
+                
+            except Exception as e:
+                logging.error(f"自动匹配失败: {e}", exc_info=True)
+                QMessageBox.critical(self, "错误", f"自动匹配失败：\n{str(e)}")
+    
+    def manage_reference_images(self, row):
+        """管理参考图"""
+        if 0 <= row < len(self.prompt_table_data):
+            data = self.prompt_table_data[row]
+            
+            try:
+                if not REFERENCE_DIALOG_AVAILABLE:
+                    QMessageBox.warning(
+                        self,
+                        "功能不可用",
+                        "参考图管理功能需要安装额外组件\n\n请确保 reference_dialog.py 文件存在"
+                    )
+                    return
+                
+                # 打开参考图管理对话框
+                dialog = ReferenceImagesDialog(
+                    data.get('group_number', data.get('number', '')),
+                    data.get('reference_images', []),
+                    self
+                )
+                
+                if dialog.exec() == QDialog.DialogCode.Accepted:
+                    # 更新参考图列表
+                    new_references = dialog.get_reference_images()
+                    data['reference_images'] = new_references
+                    
+                    logging.info(f"{data.get('group_number')} 参考图已更新: {len(new_references)} 张")
+                    
+                    # 刷新表格显示
+                    self.refresh_prompt_table()
+                    
+                    # 提示用户
+                    if new_references:
+                        QMessageBox.information(
+                            self,
+                            "更新成功",
+                            f"参考图已更新！\n\n当前共有 {len(new_references)} 张参考图"
+                        )
+                
+            except Exception as e:
+                logging.error(f"管理参考图失败: {e}", exc_info=True)
+                QMessageBox.critical(self, "错误", f"管理参考图失败：\n{str(e)}")
+    
     def on_table_cell_double_clicked(self, row, column):
-        """表格单元格双击"""
-        if column == 1:  # 提示词列
+        """表格单元格双击（适应新的6列结构）"""
+        if column == 1:  # 原始图片列
+            self.show_original_image(row)
+        
+        elif column == 2:  # 首帧提示词列
             if 0 <= row < len(self.prompt_table_data):
                 data = self.prompt_table_data[row]
                 # 打开提示词编辑对话框
-                dialog = PromptEditDialog(data['prompt'], data['number'], self)
+                dialog = PromptEditDialog(data['prompt'], data.get('group_number', data.get('number', '')), self)
                 if dialog.exec() == QDialog.DialogCode.Accepted:
                     # 用户确认保存，更新数据
                     new_text = dialog.get_text()
@@ -3388,12 +3894,16 @@ class MainWindow(QMainWindow):
                         
                         # 刷新表格显示
                         self.refresh_prompt_table()
-        elif column == 3:  # 图片列
+        
+        elif column == 3:  # 参考图列
+            self.manage_reference_images(row)
+        
+        elif column == 5:  # 生成图片列
             if 0 <= row < len(self.prompt_table_data):
                 data = self.prompt_table_data[row]
                 if data['status'] == '成功':
                     # 打开图片查看对话框（从本地文件加载）
-                    dialog = ImageViewDialog(data['number'], data['prompt'], self.save_path, self)
+                    dialog = ImageViewDialog(data.get('number', data.get('group_number', '')), data['prompt'], self.save_path, self)
                     dialog.exec()
     
     def get_image_data_map(self):

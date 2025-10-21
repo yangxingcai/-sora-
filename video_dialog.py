@@ -9,6 +9,7 @@ import asyncio
 import base64
 from pathlib import Path
 from typing import List, Optional
+from datetime import datetime
 from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, 
                             QPushButton, QFileDialog, QGroupBox, QGridLayout,
                             QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit,
@@ -1010,12 +1011,34 @@ class VideoProcessDialog(QDialog):
                     except Exception as api_err:
                         raise Exception(f"AI生成失败: {str(api_err)}")
                     
+                    # 保存首帧图片到本地
+                    frame_image_path = None
+                    try:
+                        # 创建原始图片保存目录
+                        original_images_dir = Path("original_frames")
+                        original_images_dir.mkdir(exist_ok=True)
+                        
+                        # 生成文件名（使用时间戳确保唯一性）
+                        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        frame_filename = f"frame_{timestamp}_scene{i+1}.png"
+                        frame_image_path = str(original_images_dir / frame_filename)
+                        
+                        # 保存图片
+                        cv2.imwrite(frame_image_path, scene.frame)
+                        logging.info(f"首帧已保存: {frame_image_path}")
+                    except Exception as save_err:
+                        logging.error(f"保存首帧失败: {save_err}", exc_info=True)
+                        frame_image_path = None
+                    
                     prompts.append({
                         'number': i + 1,
                         'prompt': prompt_text,
                         'status': '待处理',
                         'image_url': '',
-                        'error_msg': ''
+                        'error_msg': '',
+                        'original_image': frame_image_path,  # 添加原始图片路径
+                        'reference_images': [],  # 参考图列表（待实现）
+                        'extracted_characters': []  # 提取的角色名（待实现）
                     })
                     
                     logging.info(f"场景 {i+1} 生成成功")
@@ -1023,12 +1046,29 @@ class VideoProcessDialog(QDialog):
                 except Exception as e:
                     error_msg = str(e)
                     logging.error(f"场景 {i+1} 生成失败: {error_msg}", exc_info=True)
+                    
+                    # 即使生成失败也尝试保存首帧
+                    frame_image_path = None
+                    try:
+                        original_images_dir = Path("original_frames")
+                        original_images_dir.mkdir(exist_ok=True)
+                        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                        frame_filename = f"frame_{timestamp}_scene{i+1}_error.png"
+                        frame_image_path = str(original_images_dir / frame_filename)
+                        cv2.imwrite(frame_image_path, scene.frame)
+                        logging.info(f"失败场景首帧已保存: {frame_image_path}")
+                    except Exception as save_err:
+                        logging.error(f"保存失败场景首帧失败: {save_err}", exc_info=True)
+                    
                     prompts.append({
                         'number': i + 1,
                         'prompt': f"[生成失败] 场景 {scene.scene_index + 1}: {error_msg[:50]}",
                         'status': '待处理',
                         'image_url': '',
-                        'error_msg': error_msg
+                        'error_msg': error_msg,
+                        'original_image': frame_image_path,
+                        'reference_images': [],
+                        'extracted_characters': []
                     })
             
             progress_bar.setValue(len(scenes))
