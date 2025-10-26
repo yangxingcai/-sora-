@@ -1,29 +1,45 @@
 {
   "version": "1.0",
-  "updated_at": "2025-10-21T19:36:13.352756",
+  "updated_at": "2025-10-26T12:51:04.539474",
   "characters": [
     {
-      "name": "角色A",
+      "name": "jinu",
       "image_paths": [
-        "C:/Users/杨兴才/Desktop/情商/调整 3D 动画风格图像 (5).png",
-        "C:/Users/杨兴才/Desktop/情商/jimeng-2025-09-25-4261-人物三视图，角色参考图，一个英俊的东亚裔年轻男性，3D动漫风格，身材修长健硕，整....png"
+        "D:/自媒体工作相关/生财有术实践项目/Youtube短视频复刻/kpop7/红发女人.jpg"
       ],
       "aliases": [],
       "tags": [],
-      "usage_count": 0,
-      "created_at": "2025-10-21T15:44:39.637153",
-      "updated_at": "2025-10-21T15:46:11.209931"
+      "category_type": "",
+      "category_class": "",
+      "usage_count": 10,
+      "created_at": "2025-10-22T21:10:46.598857",
+      "updated_at": "2025-10-26T12:51:04.526281"
     },
     {
-      "name": "紫色长辫女性",
+      "name": "michael",
       "image_paths": [
-        "C:/Users/杨兴才/Desktop/情商/调整 3D 动画风格图像 (4).png"
+        "C:/Users/杨兴才/Desktop/情商/创建写实女性形象.png"
       ],
       "aliases": [],
       "tags": [],
-      "usage_count": 1,
-      "created_at": "2025-10-21T15:43:10.598017",
-      "updated_at": "2025-10-21T16:22:12.053503"
+      "category_type": "",
+      "category_class": "",
+      "usage_count": 2,
+      "created_at": "2025-10-26T12:50:07.895793",
+      "updated_at": "2025-10-26T12:51:04.539458"
+    },
+    {
+      "name": "sarah",
+      "image_paths": [
+        "D:/自媒体工作相关/生财有术实践项目/Youtube短视频复刻/kpop7/黑发男人.jpg"
+      ],
+      "aliases": [],
+      "tags": [],
+      "category_type": "",
+      "category_class": "",
+      "usage_count": 5,
+      "created_at": "2025-10-22T21:10:59.182778",
+      "updated_at": "2025-10-26T12:50:59.812142"
     }
   ]
 }

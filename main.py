@@ -11,6 +11,7 @@ import base64
 import shutil
 import ssl
 from pathlib import Path
+from datetime import datetime
 import concurrent.futures
 from functools import partial
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
@@ -46,6 +47,23 @@ try:
 except ImportError:
     logging.warning("参考图管理对话框未找到，参考图功能受限")
     REFERENCE_DIALOG_AVAILABLE = False
+
+# 导入图片画廊对话框
+try:
+    from image_gallery_dialog import ImageGalleryDialog
+    IMAGE_GALLERY_AVAILABLE = True
+except ImportError:
+    logging.warning("图片画廊对话框未找到，画廊功能受限")
+    IMAGE_GALLERY_AVAILABLE = False
+
+# 导入多账号池管理
+try:
+    from account_pool import get_account_pool
+    ACCOUNT_POOL_AVAILABLE = True
+except ImportError:
+    logging.warning("多账号池管理模块未找到，多账号功能受限")
+    ACCOUNT_POOL_AVAILABLE = False
+    GALLERY_DIALOG_AVAILABLE = False
 
 # 导入角色库管理
 try:
@@ -86,6 +104,35 @@ def get_app_path():
 
 APP_PATH = get_app_path()
 IMAGES_PATH = APP_PATH / 'images'
+
+# API平台配置（生成图片数量限制和计费信息）
+API_CONFIGS = {
+    "云雾": {
+        "max_images": 2,  # 实测只返回2张
+        "billing": "按张计费（推测）",
+        "notes": "通过云雾AI中转，实际返回2张图片"
+    },
+    "apicore": {
+        "max_images": 2,  # 需要测试确认
+        "billing": "待确认",
+        "notes": "需要实际测试确认返回数量"
+    },
+    "API易": {
+        "max_images": 1,  # DALL-E 3只支持1张
+        "billing": "按张计费 ($0.04-0.08/张)",
+        "notes": "使用DALL-E 3模型，只支持单张生成"
+    },
+    "官方DALL-E 2": {
+        "max_images": 4,  # 调整为1-4张（实用范围）
+        "billing": "按张计费 ($0.02/张)",
+        "notes": "OpenAI官方API，支持批量生成"
+    },
+    "默认": {
+        "max_images": 2,  # 保守设置
+        "billing": "未知",
+        "notes": "未知平台，使用默认设置"
+    }
+}
 
 def setup_ssl_context():
     """设置SSL上下文，解决证书验证问题"""
@@ -193,22 +240,46 @@ def image_to_base64(image_path):
         logging.error(f"转换图片为base64失败: {e}")
         return None
 
-# 配置日志
-logging.basicConfig(
-    filename=APP_PATH / 'sora_generator.log',
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    encoding='utf-8'
-)
+# 配置日志 - 使用更可靠的配置方式
+# 清除所有现有的handlers，避免重复配置
+for handler in logging.root.handlers[:]:
+    logging.root.removeHandler(handler)
+
+# 创建文件处理器
+log_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'sora_generator.log')
+file_handler = logging.FileHandler(log_file, encoding='utf-8', mode='a')
+file_handler.setLevel(logging.INFO)
+
+# 创建控制台处理器（用于调试）
+console_handler = logging.StreamHandler(sys.stdout)
+console_handler.setLevel(logging.INFO)
+
+# 设置格式
+formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+file_handler.setFormatter(formatter)
+console_handler.setFormatter(formatter)
+
+# 配置根日志记录器
+logging.root.setLevel(logging.INFO)
+logging.root.addHandler(file_handler)
+logging.root.addHandler(console_handler)
+
+# 测试日志记录
+logging.info("=" * 80)
+logging.info(f"🚀 程序启动 - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+logging.info(f"📁 工作目录: {os.getcwd()}")
+logging.info(f"📝 日志文件: {log_file}")
+logging.info("=" * 80)
 
 class WorkerSignals(QObject):
     finished = pyqtSignal(str, str, str)  # 提示词, 图片URL, 编号
     error = pyqtSignal(str, str)     # 提示词, 错误信息
     progress = pyqtSignal(str, str)  # 提示词, 状态信息
+    download_complete = pyqtSignal(str, str)  # 提示词, 文件名
 
 class AsyncWorker:
     """异步Worker类，使用协程替代线程"""
-    def __init__(self, prompt, api_key, image_data=None, api_platform="云雾", retry_count=3, number=None, signals=None):
+    def __init__(self, prompt, api_key, image_data=None, api_platform="云雾", retry_count=3, number=None, signals=None, num_images=4):
         self.prompt = prompt
         self.api_key = api_key
         self.image_data = image_data or []  # 现在包含{'name': '', 'url': '', 'path': ''} 的数据
@@ -216,30 +287,70 @@ class AsyncWorker:
         self.retry_count = retry_count
         self.number = number
         self.signals = signals  # 从外部传入信号对象
+        self.num_images = num_images  # 生成图片数量（1-4张）
         
     async def run(self):
+        logging.info(f"🚀 AsyncWorker.run() 开始执行")
+        logging.info(f"  提示词: {self.prompt[:100]}...")
+        logging.info(f"  API平台: {self.api_platform}")
+        
+        # ✅ 增强：显示参考图详情
+        if self.image_data:
+            logging.info(f"  📸 参考图数量: {len(self.image_data)}")
+            for idx, img in enumerate(self.image_data):
+                img_name = img.get('name', '未命名')
+                img_path = img.get('path', img.get('url', ''))
+                if img_path:
+                    # 只显示文件名，路径太长
+                    display_path = os.path.basename(img_path) if img_path else '无路径'
+                    logging.info(f"    [{idx+1}] {img_name} → {display_path}")
+                else:
+                    logging.info(f"    [{idx+1}] {img_name}")
+        else:
+            logging.info(f"  📸 无参考图")
+        
         try:
             # 发送进度信号
-            self.signals.progress.emit(self.prompt, "生成中...")
+            logging.info(f"  发送进度信号: 生成中...")
+            try:
+                self.signals.progress.emit(self.prompt, "生成中...")
+                logging.info(f"  进度信号发送成功")
+            except Exception as e:
+                logging.error(f"  ❌ 进度信号发送失败: {e}", exc_info=True)
             
             # 验证API密钥
+            logging.info(f"  验证API密钥...")
             if not self.api_key:
+                logging.error(f"  ❌ API密钥为空")
                 raise ValueError("API密钥不能为空")
+            
+            # 记录密钥格式信息（不显示完整密钥）
+            key_prefix = self.api_key[:10] if len(self.api_key) > 10 else self.api_key[:3]
+            key_length = len(self.api_key)
+            logging.info(f"  API密钥格式: {key_prefix}... (长度: {key_length})")
+            logging.info(f"  API密钥验证通过")
                 
             # 构建API请求
+            logging.info(f"  构建API请求...")
             if self.api_platform == "云雾":
                 api_url = "https://yunwu.ai/v1/chat/completions"
             elif self.api_platform == "apicore":
                 api_url = "https://api.apicore.ai/v1/chat/completions"
             else:  # API易
                 api_url = "https://vip.apiyi.com/v1/chat/completions"
+            
+            logging.info(f"  API URL: {api_url}")
+            
             headers = {
                 "Content-Type": "application/json",
                 "Authorization": f"Bearer {self.api_key}"
             }
+            logging.info(f"  请求头已设置 (API Key: {self.api_key[:20]}...)")
             
             # 构建消息内容
+            logging.info(f"  构建消息内容...")
             content = [{"type": "text", "text": self.prompt}]
+            logging.info(f"  基础文本内容已添加")
             
             # 记录图片路径信息用于日志
             image_path_info = []
@@ -273,8 +384,27 @@ class AsyncWorker:
                     image_path_info.append(f"网络图片: {img_data['name']} -> {img_data['url']}")
                     logging.info(f"添加网络图片: {img_data['name']} -> {img_data['url']}")
             
+            # 获取生成图片数量配置并根据API平台限制调整
+            num_images = getattr(self, 'num_images', 4)
+            
+            # 根据API平台获取最大支持数量
+            platform_config = API_CONFIGS.get(self.api_platform, API_CONFIGS["默认"])
+            max_for_platform = platform_config["max_images"]
+            
+            # 如果请求数量超过平台限制，自动调整
+            if num_images > max_for_platform:
+                logging.warning(f"  ⚠️ 请求数量({num_images})超过平台限制({max_for_platform})，自动调整为{max_for_platform}张")
+                num_images = max_for_platform
+            
+            logging.info(f"  🌐 API平台: {self.api_platform}")
+            logging.info(f"  📊 平台最大支持: {max_for_platform}张/次")
+            logging.info(f"  💵 计费方式: {platform_config['billing']}")
+            logging.info(f"  📝 说明: {platform_config['notes']}")
+            logging.info(f"  📸 本次请求: {num_images}张")
+            
             payload = {
                 "model": "sora_image",
+                "n": num_images,  # 生成图片数量（根据平台限制调整）
                 "messages": [
                     {
                         "role": "system",
@@ -286,6 +416,8 @@ class AsyncWorker:
                     }
                 ]
             }
+            
+            logging.info(f"  请求生成图片数量: {num_images} 张")
             
             # 记录请求信息
             logging.info("发送API请求:")
@@ -325,26 +457,39 @@ class AsyncWorker:
             logging.info(f"请求参数: {json.dumps(log_payload, ensure_ascii=False, indent=2)}")
             
             # 发送异步请求(带重试机制)
+            logging.info(f"  准备发送API请求 (重试次数: {self.retry_count})...")
             retry_times = 0
             while retry_times <= self.retry_count:
+                logging.info(f"  >>> 第 {retry_times + 1} 次尝试...")
                 try:
                     # 添加随机延迟，避免同时发送大量请求
                     import random
-                    await asyncio.sleep(random.uniform(0.1, 0.5))  # 异步延迟，时间缩短
+                    delay = random.uniform(0.1, 0.5)
+                    logging.info(f"  随机延迟 {delay:.2f} 秒...")
+                    await asyncio.sleep(delay)
+                    logging.info(f"  延迟结束，准备创建HTTP会话...")
                     
                     # 使用aiohttp发送异步请求
                     timeout = aiohttp.ClientTimeout(total=600)
+                    logging.info(f"  超时设置: 600秒")
                     
                     # 使用统一的SSL配置
+                    logging.info(f"  配置SSL上下文...")
                     ssl_context = setup_ssl_context()
+                    logging.info(f"  创建TCP连接器...")
                     connector = aiohttp.TCPConnector(ssl=ssl_context)
+                    logging.info(f"  连接器创建成功")
                     
+                    logging.info(f"  创建aiohttp ClientSession...")
                     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
+                        logging.info(f"  ClientSession创建成功")
+                        logging.info(f"  发送POST请求到: {api_url}")
                         async with session.post(
                             api_url, 
                             headers=headers, 
                             json=payload
                         ) as response:
+                            logging.info(f"  POST请求已发送，等待响应...")
                             # 记录响应信息
                             logging.info(f"API响应状态码: {response.status}")
                             response_text = await response.text()
@@ -353,22 +498,37 @@ class AsyncWorker:
                             response.raise_for_status()
                             data = await response.json()
                             
-                            # 从返回的markdown中提取图片URL
-                            content = data["choices"][0]["message"]["content"]
+                            # 提取所有生成的图片URL
+                            image_urls = []
                             
-                            # 尝试两种格式的图片URL
-                            image_url_match = re.search(r'\[点击下载\]\((.*?)\)', content)
-                            if not image_url_match:
-                                image_url_match = re.search(r'!\[图片\]\((.*?)\)', content)
+                            # 检查是否有多个choices（有些API在choices中返回多张图片）
+                            choices = data.get("choices", [])
+                            logging.info(f"  API返回了 {len(choices)} 个choices")
                             
-                            if image_url_match:
-                                image_url = image_url_match.group(1)
-                                logging.info(f"成功提取图片URL: {image_url}")
-                                self.signals.finished.emit(self.prompt, image_url, self.number or "")
+                            for idx, choice in enumerate(choices):
+                                content = choice.get("message", {}).get("content", "")
+                                logging.info(f"  处理第 {idx+1} 个choice，content长度: {len(content)}")
+                                
+                                # 尝试多种格式的图片URL（适配云雾API升级后的新格式）
+                                # 使用findall提取所有匹配的URL（支持一个content中有多张图片）
+                                urls_in_content = re.findall(r'(?:\[点击下载\]|!\[图片\]|\[image\])\((.*?)\)', content)
+                                
+                                if urls_in_content:
+                                    logging.info(f"  在choice {idx+1} 中找到 {len(urls_in_content)} 个图片URL")
+                                    image_urls.extend(urls_in_content)
+                                    for url in urls_in_content:
+                                        logging.info(f"    图片URL: {url}")
+                            
+                            if image_urls:
+                                logging.info(f"✅ 成功提取 {len(image_urls)} 张图片URL")
+                                # 将多个URL用分隔符连接（后续需要分割处理）
+                                urls_string = "|||".join(image_urls)  # 使用特殊分隔符
+                                self.signals.finished.emit(self.prompt, urls_string, self.number or "")
                                 return
                             else:
                                 error_msg = "响应中没有找到图片URL"
                                 logging.error(error_msg)
+                                logging.error(f"完整响应数据: {json.dumps(data, ensure_ascii=False, indent=2)[:500]}...")
                                 raise ValueError(error_msg)
                         
                 except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
@@ -552,6 +712,7 @@ class SettingsDialog(QDialog):
             self.retry_count = parent.retry_count
             self.save_path = parent.save_path
             self.image_ratio = parent.image_ratio
+            self.num_images = getattr(parent, 'num_images', 2)  # 默认生成2张
             self.style_library = parent.style_library.copy()
             self.category_links = parent.category_links.copy()
             self.current_style = parent.current_style
@@ -565,6 +726,7 @@ class SettingsDialog(QDialog):
             self.retry_count = 3
             self.save_path = ""
             self.image_ratio = "3:2"
+            self.num_images = 2  # 默认生成2张
             self.style_library = {}
             self.category_links = {}
             self.current_style = ""
@@ -699,6 +861,19 @@ class SettingsDialog(QDialog):
         self.ratio_combo = QComboBox()
         self.ratio_combo.addItems(["3:2", "2:3", "9:16"])
         params_layout.addWidget(self.ratio_combo, 1, 1)
+        
+        # 生成图片数量
+        params_layout.addWidget(QLabel("生成数量:"), 1, 2)
+        self.num_images_combo = QComboBox()
+        self.num_images_combo.addItems(["1张", "2张", "3张", "4张"])
+        self.num_images_combo.setToolTip("每次API请求生成的图片数量（1-4张）\n实际数量受API平台限制（云雾:2张, API易:1张）")
+        params_layout.addWidget(self.num_images_combo, 1, 3)
+        
+        # 添加平台限制说明
+        platform_limit_label = QLabel("💡 实际数量受API平台限制")
+        platform_limit_label.setStyleSheet("color: #666; font-size: 11px; font-style: italic;")
+        platform_limit_label.setWordWrap(True)
+        params_layout.addWidget(platform_limit_label, 2, 0, 1, 4)
         
         layout.addWidget(params_group)
         
@@ -927,7 +1102,7 @@ class SettingsDialog(QDialog):
 • 点击"添加图片"选择本地图片文件，系统会自动复制到项目目录<br>
 • <b>图片名称在全局范围内必须唯一</b>，不允许在不同分类中有重复名称<br>
 • 在提示词中包含图片名称，系统会自动添加对应的参考图<br>
-• 建议每个提示词最多包含3-4张参考图<br>
+• 建议每个提示词最多包含5张参考图<br>
 • 支持本地图片（优先）和网络图片链接（兼容旧版本）
         """)
         tips_label.setWordWrap(True)
@@ -1079,6 +1254,8 @@ class SettingsDialog(QDialog):
         self.retry_spin.setValue(self.retry_count)
         self.path_input.setText(self.save_path)
         self.ratio_combo.setCurrentText(self.image_ratio)
+        # 设置生成数量（索引从0开始，所以num_images-1）
+        self.num_images_combo.setCurrentIndex(self.num_images - 1)
         
         # 风格库
         self.refresh_style_combo()
@@ -1104,6 +1281,8 @@ class SettingsDialog(QDialog):
             self.parent().retry_count = self.retry_spin.value()
             self.parent().save_path = self.path_input.text()
             self.parent().image_ratio = self.ratio_combo.currentText()
+            # 保存生成数量（索引+1得到实际数量）
+            self.parent().num_images = self.num_images_combo.currentIndex() + 1
             self.parent().style_library = self.style_library
             self.parent().category_links = self.category_links
             self.parent().current_style = self.current_style
@@ -2337,6 +2516,10 @@ class PromptTableDelegate(QStyledItemDelegate):
         return super().sizeHint(option, index)
 
 class MainWindow(QMainWindow):
+    # 定义信号（必须在类级别定义）
+    download_complete_signal = pyqtSignal(str, str)  # 提示词, 文件名
+    download_failed_signal = pyqtSignal(str, str)  # 提示词, 错误信息
+    
     def __init__(self):
         super().__init__()
         self._init_done = False
@@ -2351,6 +2534,7 @@ class MainWindow(QMainWindow):
         self.retry_count = 3
         self.save_path = ""
         self.image_ratio = "3:2"
+        self.num_images = 2  # 默认生成2张图片
         self.style_library = {}
         self.category_links = {}
         self.current_style = ""
@@ -2366,6 +2550,14 @@ class MainWindow(QMainWindow):
         
         # 提示词数据存储
         self.prompt_table_data = []  # [{number, prompt, status, image_url, error_msg}]
+        
+        # 生成控制状态
+        self.generation_paused = False  # 生成是否暂停
+        self.pending_generation_tasks = []  # 待生成的任务列表
+        
+        # 连接信号到槽函数
+        self.download_complete_signal.connect(self.mark_download_complete)
+        self.download_failed_signal.connect(self.mark_download_failed)
         
         # 设置现代化样式
         self.setup_modern_style()
@@ -2575,6 +2767,21 @@ class MainWindow(QMainWindow):
             self.character_button.clicked.connect(self.open_character_manager)
             toolbar_layout.addWidget(self.character_button)
         
+        # TXT文本导入按钮
+        self.txt_import_button = QPushButton("📄 导入TXT")
+        self.txt_import_button.setStyleSheet("""
+            QPushButton {
+                background-color: #4caf50;
+                font-size: 14px;
+                padding: 10px 20px;
+            }
+            QPushButton:hover {
+                background-color: #45a049;
+            }
+        """)
+        self.txt_import_button.clicked.connect(self.import_txt_file)
+        toolbar_layout.addWidget(self.txt_import_button)
+        
         self.settings_button = QPushButton("⚙️ 设置中心")
         self.settings_button.setStyleSheet("""
             QPushButton {
@@ -2634,6 +2841,55 @@ class MainWindow(QMainWindow):
             self.batch_match_button.clicked.connect(self.batch_auto_match)
             button_layout.addWidget(self.batch_match_button)
         
+        # 查找和替换按钮（新增）
+        self.find_replace_button = QPushButton("🔍 查找替换")
+        self.find_replace_button.setToolTip("在首帧提示词列中查找和替换文本")
+        self.find_replace_button.clicked.connect(self.show_find_replace_dialog)
+        button_layout.addWidget(self.find_replace_button)
+        
+        # AI改写提示词按钮（新增 - 占位）
+        self.ai_rewrite_button = QPushButton("🤖 AI改写")
+        self.ai_rewrite_button.setStyleSheet("""
+            QPushButton {
+                background-color: #9c27b0;
+                color: white;
+                padding: 8px 16px;
+                font-weight: bold;
+                border: none;
+                border-radius: 4px;
+            }
+            QPushButton:hover {
+                background-color: #7b1fa2;
+            }
+            QPushButton:disabled {
+                background-color: #cccccc;
+                color: #666666;
+            }
+        """)
+        self.ai_rewrite_button.setToolTip("使用AI改写选中的提示词（功能开发中）")
+        self.ai_rewrite_button.clicked.connect(self.ai_rewrite_prompts)
+        self.ai_rewrite_button.setEnabled(False)  # 功能开发中，暂时禁用
+        button_layout.addWidget(self.ai_rewrite_button)
+        
+        # AI二次生成按钮（新增）
+        self.ai_regenerate_button = QPushButton("🔄 AI重新生成")
+        self.ai_regenerate_button.setStyleSheet("""
+            QPushButton {
+                background-color: #2196f3;
+                color: white;
+                padding: 8px 16px;
+                font-weight: bold;
+                border: none;
+                border-radius: 4px;
+            }
+            QPushButton:hover {
+                background-color: #1976d2;
+            }
+        """)
+        self.ai_regenerate_button.setToolTip("对选中的行使用AI重新生成提示词")
+        self.ai_regenerate_button.clicked.connect(self.ai_regenerate_selected)
+        button_layout.addWidget(self.ai_regenerate_button)
+        
         self.delete_prompt_button = QPushButton("🗑️ 删除选中")
         self.delete_prompt_button.clicked.connect(self.delete_selected_prompts)
         button_layout.addWidget(self.delete_prompt_button)
@@ -2645,7 +2901,46 @@ class MainWindow(QMainWindow):
         # 导出提示词按钮
         self.export_prompts_button = QPushButton("📤 导出CSV")
         self.export_prompts_button.clicked.connect(self.export_prompts_to_csv)
+        self.export_prompts_button.setToolTip("导出提示词文本到CSV文件（仅文字）")
         button_layout.addWidget(self.export_prompts_button)
+        
+        # 导出JSON按钮（包含图片）
+        self.export_json_button = QPushButton("💾 导出JSON")
+        self.export_json_button.clicked.connect(self.export_to_json)
+        self.export_json_button.setToolTip("导出完整数据到JSON文件（包含文字和图片）")
+        self.export_json_button.setStyleSheet("""
+            QPushButton {
+                background-color: #4caf50;
+                color: white;
+                border: none;
+                padding: 5px 15px;
+                border-radius: 4px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #45a049;
+            }
+        """)
+        button_layout.addWidget(self.export_json_button)
+        
+        # 导入JSON按钮（包含图片）
+        self.import_json_button = QPushButton("📂 导入JSON")
+        self.import_json_button.clicked.connect(self.import_from_json)
+        self.import_json_button.setToolTip("从JSON文件导入完整数据（包含文字和图片）")
+        self.import_json_button.setStyleSheet("""
+            QPushButton {
+                background-color: #2196f3;
+                color: white;
+                border: none;
+                padding: 5px 15px;
+                border-radius: 4px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #1976d2;
+            }
+        """)
+        button_layout.addWidget(self.import_json_button)
         
         button_layout.addStretch()
         
@@ -2694,21 +2989,22 @@ class MainWindow(QMainWindow):
         
         # 提示词表格（重构为6列）
         self.prompt_table = QTableWidget()
-        self.prompt_table.setColumnCount(6)
+        self.prompt_table.setColumnCount(7)
         self.prompt_table.setHorizontalHeaderLabels([
-            "组编号",      # 列0: G1, G2, G3...
-            "原始图片",    # 列1: 视频首帧缩略图
-            "首帧提示词",  # 列2: AI生成的提示词
-            "参考图",      # 列3: 1-3张角色参考图
-            "状态",        # 列4: 待处理/成功/失败
-            "生成图片"     # 列5: 最终生成的图片
+            "组编号",       # 列0: G1, G2, G3...
+            "原始图片",     # 列1: 视频首帧缩略图
+            "首帧提示词",   # 列2: AI生成的提示词
+            "视频提示词",   # 列3: 视频场景描述
+            "参考图",       # 列4: 1-5张角色参考图
+            "状态",         # 列5: Sora生图状态
+            "生成图片"      # 列6: Sora生成的图片
         ])
         
         # 设置表格属性
         self.prompt_table.setAlternatingRowColors(False)  # 禁用斑马纹，全部白色背景
         self.prompt_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        # 允许双击和F2键编辑
-        self.prompt_table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed)
+        # 禁用直接编辑（使用自定义对话框编辑）
+        self.prompt_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         
         # 设置表格图标尺寸（重要：这决定了缩略图在表格中的显示大小）
         self.prompt_table.setIconSize(QSize(120, 90))  # 调整为更合适的缩略图大小
@@ -2717,17 +3013,18 @@ class MainWindow(QMainWindow):
         header = self.prompt_table.horizontalHeader()
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)   # 组编号列固定
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)   # 原始图片列固定
-        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch) # 提示词列自适应
-        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)   # 参考图列固定
-        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)   # 状态列固定
-        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)   # 生成图片列固定
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch) # 首帧提示词列自适应
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch) # 视频提示词列自适应
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)   # 参考图列固定
+        header.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)   # 状态列固定
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.Fixed)   # 生成图片列固定
         
         self.prompt_table.setColumnWidth(0, 80)    # 组编号列
         self.prompt_table.setColumnWidth(1, 140)   # 原始图片列（120px图片+边距）
-        # 列2（提示词）自适应
-        self.prompt_table.setColumnWidth(3, 400)   # 参考图列（3张缩略图+按钮）
-        self.prompt_table.setColumnWidth(4, 100)   # 状态列
-        self.prompt_table.setColumnWidth(5, 140)   # 生成图片列
+        # 列2（首帧提示词）和列3（视频提示词）自适应
+        self.prompt_table.setColumnWidth(4, 500)   # 参考图列（5张缩略图+按钮，从400改为500）
+        self.prompt_table.setColumnWidth(5, 100)   # 状态列
+        self.prompt_table.setColumnWidth(6, 140)   # 生成图片列
         
         # 设置行高自适应内容
         self.prompt_table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
@@ -2774,6 +3071,48 @@ class MainWindow(QMainWindow):
         """)
         self.generate_button.clicked.connect(self.start_generation)
         control_layout.addWidget(self.generate_button)
+        
+        # 暂停生成按钮
+        self.pause_generation_button = QPushButton("⏸️ 暂停生成")
+        self.pause_generation_button.setMinimumHeight(50)
+        self.pause_generation_button.setStyleSheet("""
+            QPushButton {
+                background-color: #ff9800;
+                font-size: 14px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #f57c00;
+            }
+            QPushButton:disabled {
+                background-color: #cccccc;
+                color: #666666;
+            }
+        """)
+        self.pause_generation_button.clicked.connect(self.pause_generation)
+        self.pause_generation_button.setEnabled(False)  # 初始状态禁用
+        control_layout.addWidget(self.pause_generation_button)
+        
+        # 恢复生成按钮
+        self.resume_generation_button = QPushButton("▶️ 恢复生成")
+        self.resume_generation_button.setMinimumHeight(50)
+        self.resume_generation_button.setStyleSheet("""
+            QPushButton {
+                background-color: #2196f3;
+                font-size: 14px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #1976d2;
+            }
+            QPushButton:disabled {
+                background-color: #cccccc;
+                color: #666666;
+            }
+        """)
+        self.resume_generation_button.clicked.connect(self.resume_generation)
+        self.resume_generation_button.setEnabled(False)  # 初始状态禁用
+        control_layout.addWidget(self.resume_generation_button)
         
         # 重新生成选中按钮
         self.regenerate_selected_button = QPushButton("🔄 重新生成选中")
@@ -2917,7 +3256,7 @@ class MainWindow(QMainWindow):
                 try:
                     group_num = start_group_number + i
                     new_item = {
-                        'group_number': f"G{group_num}",           # 新增：组编号
+                        'group_number': prompt_item.get('group_number', f"G{group_num}"),  # 使用传入的组编号
                         'number': str(group_num),                   # 保留：向后兼容
                         'prompt': prompt_item.get('prompt', ''),
                         'status': '待处理',
@@ -2925,7 +3264,9 @@ class MainWindow(QMainWindow):
                         'error_msg': '',
                         'original_image': prompt_item.get('original_image'),  # 新增：原始图片
                         'reference_images': prompt_item.get('reference_images', []),  # 新增：参考图
-                        'extracted_characters': prompt_item.get('extracted_characters', [])  # 新增：提取的角色名
+                        'extracted_characters': prompt_item.get('extracted_characters', []),  # 新增：提取的角色名
+                        'first_frame_prompt': prompt_item.get('first_frame_prompt', ''),  # 新增：首帧提示词
+                        'video_prompt_text': prompt_item.get('video_prompt_text', '')  # 新增：视频提示词
                     }
                     self.prompt_table_data.append(new_item)
                     self.prompt_numbers[new_item['prompt']] = str(group_num)
@@ -2992,54 +3333,135 @@ class MainWindow(QMainWindow):
     
     def run_async_worker(self, prompt, image_data_list, number, idx, original_prompt):
         """运行异步Worker"""
+        logging.info(f"🔧 run_async_worker 开始执行")
+        logging.info(f"  参数: prompt={prompt[:50]}..., number={number}, idx={idx}")
+        logging.info(f"  图片数据列表长度: {len(image_data_list)}")
+        
         try:
+            # 在主线程中创建信号对象（关键！）
+            logging.info(f"  在主线程中创建WorkerSignals...")
+            signals = WorkerSignals()
+            
+            # 连接信号到槽函数
+            signals.finished.connect(lambda p, url, num: self.handle_success(p, url, num, idx, original_prompt))
+            signals.error.connect(lambda p, err: self.handle_error(p, err, idx, original_prompt))
+            signals.progress.connect(lambda p, status: self.handle_progress(p, status, original_prompt))
+            logging.info(f"  WorkerSignals在主线程中创建并连接成功")
+            
+            # 获取或创建事件循环
+            logging.info(f"  调用 get_or_create_event_loop...")
+            loop = self.get_or_create_event_loop()
+            logging.info(f"  事件循环获取成功: {loop}")
+            logging.info(f"  事件循环是否运行: {loop.is_running()}")
+            logging.info(f"  事件循环是否关闭: {loop.is_closed()}")
+            
             # 在事件循环中运行异步任务
+            logging.info(f"  调用 asyncio.run_coroutine_threadsafe...")
             future = asyncio.run_coroutine_threadsafe(
-                self._execute_async_worker(prompt, image_data_list, number, idx, original_prompt),
-                self.get_or_create_event_loop()
+                self._execute_async_worker(prompt, image_data_list, number, idx, original_prompt, signals),
+                loop
             )
-            logging.info(f"创建异步任务: {prompt[:50]}...")
+            logging.info(f"  asyncio.run_coroutine_threadsafe 调用成功")
+            logging.info(f"  Future对象: {future}")
+            logging.info(f"✅ 创建异步任务成功: {prompt[:50]}...")
         except Exception as e:
-            logging.error(f"创建异步任务失败: {e}")
+            logging.error(f"❌ 创建异步任务失败: {e}", exc_info=True)
             # 回退到错误处理
             self.handle_error(prompt, f"任务创建失败: {str(e)}", idx, original_prompt)
     
     def get_or_create_event_loop(self):
         """获取或创建事件循环"""
-        if not hasattr(self, '_event_loop') or self._event_loop.is_closed():
+        logging.info(f"⚙️ get_or_create_event_loop 开始执行")
+        
+        # 检查是否已有事件循环
+        has_loop = hasattr(self, '_event_loop')
+        logging.info(f"  是否已有_event_loop属性: {has_loop}")
+        
+        if has_loop:
+            is_closed = self._event_loop.is_closed()
+            logging.info(f"  现有事件循环是否关闭: {is_closed}")
+        else:
+            is_closed = True
+        
+        if not has_loop or is_closed:
+            logging.info(f"  需要创建新的事件循环")
+            
+            # 创建新的事件循环
+            logging.info(f"  调用 asyncio.new_event_loop()...")
             self._event_loop = asyncio.new_event_loop()
+            logging.info(f"  新事件循环创建成功: {self._event_loop}")
+            
             # 在新线程中运行事件循环
             import threading
+            logging.info(f"  准备创建后台线程运行事件循环...")
+            
             def run_loop():
+                logging.info(f"    🧵 后台线程启动 (Thread ID: {threading.get_ident()})")
+                logging.info(f"    设置事件循环...")
                 asyncio.set_event_loop(self._event_loop)
-                self._event_loop.run_forever()
+                logging.info(f"    启动事件循环 run_forever()...")
+                try:
+                    self._event_loop.run_forever()
+                    logging.info(f"    事件循环已停止")
+                except Exception as e:
+                    logging.error(f"    ❌ 事件循环运行出错: {e}", exc_info=True)
+            
             self._loop_thread = threading.Thread(target=run_loop, daemon=True)
+            logging.info(f"  启动后台线程...")
             self._loop_thread.start()
+            logging.info(f"  后台线程已启动")
+            
+            # 等待一小段时间确保线程启动
+            import time
+            time.sleep(0.1)
+            logging.info(f"  后台线程状态: alive={self._loop_thread.is_alive()}")
+        else:
+            logging.info(f"  使用现有的事件循环")
+        
+        logging.info(f"✅ 返回事件循环: {self._event_loop}")
         return self._event_loop
     
-    async def _execute_async_worker(self, prompt, image_data_list, number, idx, original_prompt):
+    async def _execute_async_worker(self, prompt, image_data_list, number, idx, original_prompt, signals):
         """执行异步Worker"""
-        # 创建信号对象
-        signals = WorkerSignals()
-        signals.finished.connect(lambda p, url, num: self.handle_success(p, url, num, idx, original_prompt))
-        signals.error.connect(lambda p, err: self.handle_error(p, err, idx, original_prompt))
-        signals.progress.connect(lambda p, status: self.handle_progress(p, status, original_prompt))
+        logging.info(f"⚡ _execute_async_worker 开始执行 (async)")
+        logging.info(f"  prompt={prompt[:50]}..., number={number}, idx={idx}")
+        logging.info(f"  signals对象: {signals} (已在主线程中创建)")
         
         # 创建异步Worker
-        worker = AsyncWorker(prompt, self.api_key, image_data_list, self.api_platform, self.retry_count, number, signals)
+        logging.info(f"  创建AsyncWorker...")
+        worker = AsyncWorker(prompt, self.api_key, image_data_list, self.api_platform, self.retry_count, number, signals, self.num_images)
+        logging.info(f"  AsyncWorker创建成功（请求生成{self.num_images}张）")
         
         # 控制并发数量
         if not self.semaphore:
+            logging.info(f"  创建Semaphore (并发数: {self.max_concurrent_tasks})...")
             self.semaphore = asyncio.Semaphore(self.max_concurrent_tasks)
+            logging.info(f"  Semaphore创建成功")
+        else:
+            logging.info(f"  使用现有Semaphore")
         
         # 创建任务
+        logging.info(f"  创建asyncio.Task...")
         task = asyncio.create_task(self._run_with_semaphore(worker))
+        logging.info(f"  Task创建成功: {task}")
+        
         self.async_tasks.add(task)
+        logging.info(f"  Task已添加到async_tasks集合 (当前任务数: {len(self.async_tasks)})")
         
         # 任务完成后清理
         task.add_done_callback(self.async_tasks.discard)
+        logging.info(f"  Task完成回调已设置")
         
-        return await task
+        logging.info(f"  等待Task执行...")
+        result = await task
+        logging.info(f"✅ _execute_async_worker 执行完成")
+        
+        # 任务完成后，检查是否需要继续下一个任务
+        if self.generation_in_progress and not self.generation_paused:
+            # 使用QTimer在主线程中继续下一个任务
+            QTimer.singleShot(100, self._continue_pending_generation)
+        
+        return result
     
     async def _run_with_semaphore(self, worker):
         """在信号量控制下运行Worker"""
@@ -3119,6 +3541,231 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 QMessageBox.critical(self, "错误", f"导入CSV文件失败: {str(e)}")
     
+    def import_txt_file(self):
+        """导入TXT文件（支持CSV格式和纯文本格式）"""
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择TXT文件",
+            "",
+            "Text Files (*.txt);;All Files (*)"
+        )
+        
+        if file_path:
+            try:
+                # 尝试不同的编码方式读取TXT文件
+                encodings = ['utf-8', 'gbk', 'gb2312', 'gb18030']
+                content = None
+                
+                for encoding in encodings:
+                    try:
+                        with open(file_path, 'r', encoding=encoding) as f:
+                            content = f.read()
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                
+                if content is None:
+                    QMessageBox.critical(self, "错误", "无法读取TXT文件，请确保文件编码为UTF-8、GBK、GB2312或GB18030")
+                    return
+                
+                # 检查文件格式并解析
+                file_ext = file_path.lower().split('.')[-1]
+                
+                if file_ext == 'txt' and '组编号' in content and '首帧提示词' in content:
+                    # 解析特殊格式的TXT文件（多行提示词）
+                    try:
+                        # 处理不同的换行符格式
+                        content = content.replace('\r\n', '\n').replace('\r', '\n')
+                        lines = content.split('\n')
+                        
+                        logging.info(f"特殊格式TXT文件解析开始，总行数: {len(lines)}")
+                        
+                        prompts = []
+                        current_prompt = None
+                        current_video_prompt = None
+                        in_first_prompt = False
+                        in_video_prompt = False
+                        prompt_count = 0
+                        
+                        for i, line in enumerate(lines):
+                            line = line.strip()
+                            
+                            # 跳过标题行
+                            if i == 0 and '组编号' in line:
+                                continue
+                            
+                            # 检测新的提示词开始（数字开头）
+                            if line and line[0].isdigit() and ',' in line:
+                                # 保存上一个提示词
+                                if current_prompt:
+                                    prompts.append({
+                                        'first_prompt': current_prompt.strip(),
+                                        'video_prompt': current_video_prompt.strip() if current_video_prompt else ''
+                                    })
+                                    prompt_count += 1
+                                    logging.debug(f"第{prompt_count}个提示词: {current_prompt[:50]}...")
+                                
+                                # 开始新的提示词
+                                parts = line.split(',', 3)  # 最多分割3次
+                                if len(parts) >= 2:
+                                    current_prompt = parts[1].strip('"')
+                                    current_video_prompt = ''
+                                    in_first_prompt = True
+                                    in_video_prompt = False
+                                    
+                                    # 如果首帧提示词在同一行开始
+                                    if current_prompt.startswith('['):
+                                        in_first_prompt = True
+                                    else:
+                                        current_prompt = ''
+                                continue
+                            
+                            # 处理首帧提示词内容
+                            if in_first_prompt and not in_video_prompt:
+                                if line.startswith('","') and line.endswith('","'):
+                                    # 首帧提示词结束，视频提示词开始
+                                    prompt_end = line[3:-3]  # 去掉 '","' 和 '","'
+                                    if current_prompt:
+                                        current_prompt += '\n' + prompt_end
+                                    else:
+                                        current_prompt = prompt_end
+                                    in_first_prompt = False
+                                    in_video_prompt = True
+                                    current_video_prompt = ''
+                                elif line.startswith('","'):
+                                    # 首帧提示词结束
+                                    prompt_end = line[3:]  # 去掉 '","'
+                                    if current_prompt:
+                                        current_prompt += '\n' + prompt_end
+                                    else:
+                                        current_prompt = prompt_end
+                                    in_first_prompt = False
+                                    in_video_prompt = True
+                                    current_video_prompt = ''
+                                elif line.endswith('","'):
+                                    # 首帧提示词结束
+                                    prompt_end = line[:-3]  # 去掉 '","'
+                                    if current_prompt:
+                                        current_prompt += '\n' + prompt_end
+                                    else:
+                                        current_prompt = prompt_end
+                                    in_first_prompt = False
+                                    in_video_prompt = True
+                                    current_video_prompt = ''
+                                else:
+                                    # 继续首帧提示词
+                                    if current_prompt:
+                                        current_prompt += '\n' + line
+                                    else:
+                                        current_prompt = line
+                                continue
+                            
+                            # 处理视频提示词内容
+                            if in_video_prompt:
+                                if line.endswith('"') and not line.startswith('"'):
+                                    # 视频提示词结束
+                                    if current_video_prompt:
+                                        current_video_prompt += '\n' + line[:-1]  # 去掉最后的引号
+                                    else:
+                                        current_video_prompt = line[:-1]
+                                    in_video_prompt = False
+                                else:
+                                    # 继续视频提示词
+                                    if current_video_prompt:
+                                        current_video_prompt += '\n' + line
+                                    else:
+                                        current_video_prompt = line
+                                continue
+                        
+                        # 保存最后一个提示词
+                        if current_prompt:
+                            prompts.append({
+                                'first_prompt': current_prompt.strip(),
+                                'video_prompt': current_video_prompt.strip() if current_video_prompt else ''
+                            })
+                            prompt_count += 1
+                            logging.debug(f"第{prompt_count}个提示词: {current_prompt[:50]}...")
+                        
+                        # 处理文件末尾没有引号结尾的情况
+                        if in_video_prompt and current_video_prompt:
+                            # 如果还在视频提示词状态，说明文件没有以引号结尾
+                            # 将当前视频提示词保存
+                            if current_prompt:
+                                # 更新最后一个提示词的视频提示词
+                                if prompts:
+                                    prompts[-1]['video_prompt'] = current_video_prompt.strip()
+                                    logging.debug(f"更新最后一个提示词的视频提示词: {current_video_prompt[:50]}...")
+                        
+                        logging.info(f"特殊格式TXT解析完成，有效提示词数量: {len(prompts)}")
+                        
+                    except Exception as e:
+                        logging.error(f"解析特殊格式TXT文件失败: {str(e)}", exc_info=True)
+                        QMessageBox.critical(self, "错误", f"解析特殊格式TXT文件失败: {str(e)}")
+                        return
+                else:
+                    # 解析纯文本格式
+                    content = content.replace('\r\n', '\n').replace('\r', '\n')
+                    lines = content.split('\n')
+                    prompts = []
+                    
+                    logging.info(f"纯文本TXT文件解析开始，总行数: {len(lines)}")
+                    
+                    for i, line in enumerate(lines):
+                        line = line.strip()
+                        if line:  # 跳过空行
+                            prompts.append({
+                                'first_prompt': line,
+                                'video_prompt': ''
+                            })
+                            logging.debug(f"第{i+1}行有效内容: {line[:50]}...")
+                        else:
+                            logging.debug(f"第{i+1}行为空行，跳过")
+                    
+                    logging.info(f"纯文本TXT解析完成，有效提示词数量: {len(prompts)}")
+                
+                if not prompts:
+                    QMessageBox.warning(self, "提示", "TXT文件中没有找到有效的提示词内容")
+                    return
+                
+                # 清空现有数据
+                self.prompt_table_data.clear()
+                self.prompt_numbers.clear()
+                
+                # 添加提示词到数据
+                for index, prompt_data in enumerate(prompts):
+                    display_number = str(index + 1)
+                    
+                    # 添加到数据列表
+                    self.prompt_table_data.append({
+                        'number': display_number,
+                        'prompt': prompt_data['first_prompt'],
+                        'status': '等待中',
+                        'image_url': '',
+                        'error_msg': '',
+                        'video_prompt': prompt_data['video_prompt'],
+                        'original_image': None,
+                        'reference_images': [],
+                        'group_number': f"T{index + 1}"  # TXT导入的组编号
+                    })
+                    
+                    self.prompt_numbers[prompt_data['first_prompt']] = display_number
+                
+                # 刷新表格显示
+                self.refresh_prompt_table()
+                self.update_prompt_stats()
+                
+                # 显示详细的导入信息
+                QMessageBox.information(
+                    self, 
+                    "导入成功", 
+                    f"成功导入 {len(self.prompt_table_data)} 个提示词\n\n"
+                    f"首帧提示词: {len(self.prompt_table_data)} 个\n"
+                    f"视频提示词: {sum(1 for p in self.prompt_table_data if p['video_prompt']) if self.prompt_table_data else 0} 个"
+                )
+                
+            except Exception as e:
+                QMessageBox.critical(self, "错误", f"导入TXT文件失败: {str(e)}")
+    
     def clear_prompts(self):
         """清空导入的提示词列表"""
         if not self.prompt_table_data:
@@ -3181,6 +3828,303 @@ class MainWindow(QMainWindow):
             except Exception as e:
                 QMessageBox.critical(self, "导出失败", f"导出过程中出现错误: {str(e)}")
     
+    def export_to_json(self):
+        """导出完整数据到JSON文件（包含文字和图片）"""
+        if not self.prompt_table_data:
+            QMessageBox.warning(self, "提示", "没有可导出的数据")
+            return
+        
+        # 选择保存路径
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出为JSON",
+            f"sora_data_{time.strftime('%Y%m%d_%H%M%S')}.json",
+            "JSON Files (*.json);;All Files (*)"
+        )
+        
+        if not file_path:
+            return
+        
+        try:
+            # 准备导出数据
+            export_data = {
+                'version': '3.4',
+                'export_time': time.strftime('%Y-%m-%d %H:%M:%S'),
+                'total_count': len(self.prompt_table_data),
+                'data': []
+            }
+            
+            # 处理每一行数据
+            for i, data in enumerate(self.prompt_table_data):
+                try:
+                    item = {
+                        'group_number': data.get('group_number', f"G{i+1}"),
+                        'number': data.get('number', str(i+1)),
+                        'prompt': data.get('prompt', ''),
+                        'video_prompt': data.get('video_prompt', ''),
+                        'status': data.get('status', '等待中'),
+                        'image_url': data.get('image_url', ''),
+                        'error_msg': data.get('error_msg', '')
+                    }
+                    
+                    # 处理原始图片（转base64或保存路径）
+                    original_image = data.get('original_image')
+                    if original_image:
+                        if os.path.exists(original_image):
+                            try:
+                                with open(original_image, 'rb') as f:
+                                    image_data = f.read()
+                                    item['original_image'] = {
+                                        'type': 'base64',
+                                        'data': base64.b64encode(image_data).decode('utf-8'),
+                                        'filename': os.path.basename(original_image)
+                                    }
+                                logging.info(f"原始图片已编码为base64: {original_image}")
+                            except Exception as e:
+                                logging.error(f"读取原始图片失败: {e}")
+                                item['original_image'] = {
+                                    'type': 'path',
+                                    'data': original_image
+                                }
+                        else:
+                            item['original_image'] = {
+                                'type': 'path',
+                                'data': original_image
+                            }
+                    else:
+                        item['original_image'] = None
+                    
+                    # 处理参考图（转base64或保存路径）
+                    reference_images = data.get('reference_images', [])
+                    item['reference_images'] = []
+                    for ref_img in reference_images:
+                        if os.path.exists(ref_img):
+                            try:
+                                with open(ref_img, 'rb') as f:
+                                    image_data = f.read()
+                                    item['reference_images'].append({
+                                        'type': 'base64',
+                                        'data': base64.b64encode(image_data).decode('utf-8'),
+                                        'filename': os.path.basename(ref_img)
+                                    })
+                                logging.info(f"参考图已编码为base64: {ref_img}")
+                            except Exception as e:
+                                logging.error(f"读取参考图失败: {e}")
+                                item['reference_images'].append({
+                                    'type': 'path',
+                                    'data': ref_img
+                                })
+                        else:
+                            item['reference_images'].append({
+                                'type': 'path',
+                                'data': ref_img
+                            })
+                    
+                    # 添加其他字段
+                    item['extracted_characters'] = data.get('extracted_characters', [])
+                    
+                    export_data['data'].append(item)
+                    
+                except Exception as e:
+                    logging.error(f"导出第 {i+1} 行数据失败: {e}", exc_info=True)
+                    continue
+            
+            # 保存到JSON文件
+            with open(file_path, 'w', encoding='utf-8') as f:
+                json.dump(export_data, f, ensure_ascii=False, indent=2)
+            
+            QMessageBox.information(
+                self, "导出成功",
+                f"✅ 成功导出 {len(export_data['data'])} 行数据！\n\n"
+                f"导出信息：\n"
+                f"• 文件路径：{file_path}\n"
+                f"• 数据版本：{export_data['version']}\n"
+                f"• 导出时间：{export_data['export_time']}\n\n"
+                f"💡 图片已编码为base64，可以完整恢复"
+            )
+            
+            logging.info(f"成功导出 {len(export_data['data'])} 行数据到: {file_path}")
+            
+        except Exception as e:
+            logging.error(f"导出JSON失败: {e}", exc_info=True)
+            QMessageBox.critical(self, "导出失败", f"导出过程中出现错误：\n{str(e)}")
+    
+    def import_from_json(self):
+        """从JSON文件导入完整数据（包含文字和图片）"""
+        # 选择文件
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择JSON文件",
+            "",
+            "JSON Files (*.json);;All Files (*)"
+        )
+        
+        if not file_path:
+            return
+        
+        try:
+            # 读取JSON文件
+            with open(file_path, 'r', encoding='utf-8') as f:
+                import_data = json.load(f)
+            
+            # 验证数据格式
+            if 'data' not in import_data:
+                QMessageBox.critical(self, "导入失败", "JSON文件格式不正确：缺少'data'字段")
+                return
+            
+            data_list = import_data['data']
+            if not data_list:
+                QMessageBox.warning(self, "提示", "JSON文件中没有数据")
+                return
+            
+            # 询问是否清空现有数据
+            reply = QMessageBox.question(
+                self,
+                "导入数据",
+                f"即将导入 {len(data_list)} 行数据。\n\n"
+                f"导入信息：\n"
+                f"• 版本：{import_data.get('version', '未知')}\n"
+                f"• 导出时间：{import_data.get('export_time', '未知')}\n\n"
+                "是否清空现有数据？\n"
+                "选择「是」将清空现有数据\n"
+                "选择「否」将追加到现有数据后",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel
+            )
+            
+            if reply == QMessageBox.StandardButton.Cancel:
+                return
+            
+            if reply == QMessageBox.StandardButton.Yes:
+                # 清空现有数据
+                self.prompt_table_data.clear()
+                self.prompt_numbers.clear()
+                self.generated_images.clear()
+                logging.info("已清空现有数据")
+            
+            # 计算起始组号
+            start_index = len(self.prompt_table_data)
+            
+            # 导入数据
+            success_count = 0
+            error_count = 0
+            
+            for i, item in enumerate(data_list):
+                try:
+                    # 准备目标目录
+                    if not os.path.exists('original_frames'):
+                        os.makedirs('original_frames')
+                    if not os.path.exists('reference_images'):
+                        os.makedirs('reference_images')
+                    
+                    # 构建新数据项（保留图片列结构）
+                    new_item = {
+                        'group_number': item.get('group_number', f"G{start_index + i + 1}"),
+                        'number': str(start_index + i + 1),
+                        'prompt': item.get('prompt', ''),
+                        'video_prompt': item.get('video_prompt', ''),
+                        'status': '等待中',  # 重置状态
+                        'image_url': '',     # 清空生成的图片
+                        'error_msg': '',
+                        'reference_images': [],
+                        'extracted_characters': item.get('extracted_characters', [])
+                    }
+                    
+                    # 恢复原始图片
+                    original_image_data = item.get('original_image')
+                    if original_image_data:
+                        if isinstance(original_image_data, dict):
+                            if original_image_data.get('type') == 'base64':
+                                # 从base64恢复图片
+                                try:
+                                    image_bytes = base64.b64decode(original_image_data['data'])
+                                    filename = original_image_data.get('filename', f'original_{start_index + i + 1}.png')
+                                    save_path = os.path.join('original_frames', filename)
+                                    
+                                    with open(save_path, 'wb') as f:
+                                        f.write(image_bytes)
+                                    
+                                    new_item['original_image'] = save_path
+                                    logging.info(f"恢复原始图片: {save_path}")
+                                except Exception as e:
+                                    logging.error(f"恢复原始图片失败: {e}")
+                                    new_item['original_image'] = None
+                            elif original_image_data.get('type') == 'path':
+                                # 使用路径（如果文件存在）
+                                path = original_image_data['data']
+                                if os.path.exists(path):
+                                    new_item['original_image'] = path
+                                else:
+                                    new_item['original_image'] = None
+                        elif isinstance(original_image_data, str):
+                            # 兼容旧格式（直接是路径）
+                            if os.path.exists(original_image_data):
+                                new_item['original_image'] = original_image_data
+                            else:
+                                new_item['original_image'] = None
+                    else:
+                        new_item['original_image'] = None
+                    
+                    # 恢复参考图
+                    reference_images_data = item.get('reference_images', [])
+                    for j, ref_img_data in enumerate(reference_images_data):
+                        if isinstance(ref_img_data, dict):
+                            if ref_img_data.get('type') == 'base64':
+                                # 从base64恢复参考图
+                                try:
+                                    image_bytes = base64.b64decode(ref_img_data['data'])
+                                    filename = ref_img_data.get('filename', f'ref_{start_index + i + 1}_{j + 1}.png')
+                                    save_path = os.path.join('reference_images', filename)
+                                    
+                                    with open(save_path, 'wb') as f:
+                                        f.write(image_bytes)
+                                    
+                                    new_item['reference_images'].append(save_path)
+                                    logging.info(f"恢复参考图: {save_path}")
+                                except Exception as e:
+                                    logging.error(f"恢复参考图失败: {e}")
+                            elif ref_img_data.get('type') == 'path':
+                                # 使用路径（如果文件存在）
+                                path = ref_img_data['data']
+                                if os.path.exists(path):
+                                    new_item['reference_images'].append(path)
+                        elif isinstance(ref_img_data, str):
+                            # 兼容旧格式（直接是路径）
+                            if os.path.exists(ref_img_data):
+                                new_item['reference_images'].append(ref_img_data)
+                    
+                    # 添加到数据列表
+                    self.prompt_table_data.append(new_item)
+                    self.prompt_numbers[new_item['prompt']] = new_item['number']
+                    success_count += 1
+                    
+                except Exception as e:
+                    logging.error(f"导入第 {i+1} 行数据失败: {e}", exc_info=True)
+                    error_count += 1
+                    continue
+            
+            # 刷新表格显示
+            self.refresh_prompt_table()
+            self.update_prompt_stats()
+            
+            # 显示导入结果
+            result_msg = f"✅ 导入完成！\n\n"
+            result_msg += f"📊 导入统计：\n"
+            result_msg += f"• 成功：{success_count} 行\n"
+            if error_count > 0:
+                result_msg += f"• 失败：{error_count} 行\n"
+            result_msg += f"• 总计：{len(data_list)} 行\n\n"
+            result_msg += f"💡 图片列已完整恢复"
+            
+            QMessageBox.information(self, "导入成功", result_msg)
+            
+            logging.info(f"成功导入 {success_count} 行数据，失败 {error_count} 行")
+            
+        except json.JSONDecodeError as e:
+            QMessageBox.critical(self, "导入失败", f"JSON文件格式错误：\n{str(e)}")
+        except Exception as e:
+            logging.error(f"导入JSON失败: {e}", exc_info=True)
+            QMessageBox.critical(self, "导入失败", f"导入过程中出现错误：\n{str(e)}")
+    
     def refresh_main_style_combo(self):
         """刷新主界面的风格选择下拉框"""
         # 阻止信号触发，避免循环调用
@@ -3233,135 +4177,195 @@ class MainWindow(QMainWindow):
 
     def refresh_prompt_table(self):
         """刷新提示词表格显示（支持新的6列结构）"""
-        self.prompt_table.setRowCount(len(self.prompt_table_data))
+        try:
+            # 检查表格是否初始化
+            if not hasattr(self, 'prompt_table') or self.prompt_table is None:
+                logging.error("prompt_table 未初始化")
+                return
+            
+            if not hasattr(self, 'prompt_table_data'):
+                logging.error("prompt_table_data 未初始化")
+                return
+            
+            self.prompt_table.setRowCount(len(self.prompt_table_data))
+        except Exception as e:
+            logging.error(f"设置表格行数失败: {e}", exc_info=True)
+            return
         
         for row, data in enumerate(self.prompt_table_data):
-            # 确保数据结构完整（向后兼容）
-            if 'group_number' not in data:
-                data['group_number'] = f"G{row + 1}"
-            if 'original_image' not in data:
-                data['original_image'] = None
-            if 'reference_images' not in data:
-                data['reference_images'] = []
+            try:
+                self._refresh_single_row(row, data)
+            except Exception as e:
+                logging.error(f"刷新行 {row} 失败: {e}", exc_info=True)
+                # 继续处理下一行，不要让一行的错误影响整个表格
+                continue
+    
+    def _refresh_single_row(self, row, data):
+        """刷新单个表格行（从refresh_prompt_table中提取，便于异常隔离）"""
+        # 确保数据结构完整（向后兼容）
+        if 'group_number' not in data:
+            data['group_number'] = f"G{row + 1}"
+        if 'original_image' not in data:
+            data['original_image'] = None
+        if 'reference_images' not in data:
+            data['reference_images'] = []
+        
+        # 列0: 组编号
+        group_number_item = QTableWidgetItem(data['group_number'])
+        group_number_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.prompt_table.setItem(row, 0, group_number_item)
+        
+        # 列1: 原始图片（视频首帧）
+        if THUMBNAIL_WIDGETS_AVAILABLE and data.get('original_image'):
+            # 使用缩略图组件显示实际图片
+            thumbnail = ThumbnailLabel(data['original_image'], size=(120, 90))
+            thumbnail.clicked.connect(lambda checked=False, r=row: self.manage_original_image(r))
             
-            # 列0: 组编号
-            group_number_item = QTableWidgetItem(data['group_number'])
-            group_number_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.prompt_table.setItem(row, 0, group_number_item)
+            # 创建容器居中显示
+            container = QWidget()
+            layout = QHBoxLayout(container)
+            layout.setContentsMargins(5, 5, 5, 5)
+            layout.addWidget(thumbnail)
+            layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
             
-            # 列1: 原始图片（视频首帧）
-            if THUMBNAIL_WIDGETS_AVAILABLE and data.get('original_image'):
-                # 使用缩略图组件显示实际图片
-                thumbnail = ThumbnailLabel(data['original_image'], size=(120, 90))
-                thumbnail.clicked.connect(lambda checked=False, r=row: self.show_original_image(r))
-                
-                # 创建容器居中显示
-                container = QWidget()
-                layout = QHBoxLayout(container)
-                layout.setContentsMargins(5, 5, 5, 5)
-                layout.addWidget(thumbnail)
-                layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                
-                self.prompt_table.setCellWidget(row, 1, container)
+            self.prompt_table.setCellWidget(row, 1, container)
+        elif not data.get('original_image'):
+            # 没有图片时，显示上传按钮
+            container = QWidget()
+            layout = QVBoxLayout(container)
+            layout.setContentsMargins(5, 5, 5, 5)
+            layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            
+            upload_btn = QPushButton("📤\n上传图片")
+            upload_btn.setFixedSize(120, 90)
+            upload_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #f0f0f0;
+                    border: 2px dashed #ccc;
+                    border-radius: 4px;
+                    color: #666;
+                    font-size: 11px;
+                }
+                QPushButton:hover {
+                    background-color: #e3f2fd;
+                    border-color: #1976d2;
+                    color: #1976d2;
+                }
+            """)
+            upload_btn.setToolTip("点击上传原始图片")
+            upload_btn.clicked.connect(lambda checked=False, r=row: self.upload_original_image(r))
+            layout.addWidget(upload_btn)
+            
+            self.prompt_table.setCellWidget(row, 1, container)
+        else:
+            # 降级显示：使用文本
+            original_img_item = QTableWidgetItem()
+            original_img_item.setFlags(original_img_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            original_img_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if data.get('original_image'):
+                original_img_item.setText("[首帧]")
+                original_img_item.setToolTip("视频首帧图片\n双击管理")
             else:
-                # 降级显示：使用文本
-                original_img_item = QTableWidgetItem()
-                original_img_item.setFlags(original_img_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                original_img_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if data.get('original_image'):
-                    original_img_item.setText("[首帧]")
-                    original_img_item.setToolTip("视频首帧图片\n点击查看大图")
-                else:
-                    original_img_item.setText("-")
-                    original_img_item.setForeground(QColor("#999"))
-                self.prompt_table.setItem(row, 1, original_img_item)
-            
-            # 列2: 首帧提示词
-            prompt_item = QTableWidgetItem(data['prompt'])
-            prompt_item.setToolTip("双击此处编辑提示词")
-            prompt_item.setFlags(prompt_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            prompt_item.setTextAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-            self.prompt_table.setItem(row, 2, prompt_item)
-            
-            # 列3: 参考图（1-3张）
-            ref_images = data.get('reference_images', [])
-            ref_count = len(ref_images)
-            
-            # 创建参考图容器（总是使用Widget，包含缩略图和按钮）
-            ref_container = QWidget()
-            ref_layout = QHBoxLayout(ref_container)
-            ref_layout.setContentsMargins(5, 5, 5, 5)
-            ref_layout.setSpacing(5)
-            
-            if THUMBNAIL_WIDGETS_AVAILABLE and ref_count > 0:
-                # 显示最多3张缩略图
-                for i, img_path in enumerate(ref_images[:3]):
-                    thumbnail = ThumbnailLabel(img_path, size=(80, 80))
-                    thumbnail.clicked.connect(lambda checked=False, r=row: self.manage_reference_images(r))
-                    ref_layout.addWidget(thumbnail)
-            
-            # 智能匹配按钮（总是显示）
-            if SMART_MATCHER_AVAILABLE and CHARACTER_LIBRARY_AVAILABLE:
-                match_btn = QPushButton("🔍\n自动匹配")
-                match_btn.setFixedSize(80, 80)
-                match_btn.setStyleSheet("""
-                    QPushButton {
-                        background-color: #fff3e0;
-                        border: 2px solid #ff9800;
-                        border-radius: 4px;
-                        color: #ff9800;
-                        font-size: 11px;
-                        font-weight: bold;
-                    }
-                    QPushButton:hover {
-                        background-color: #ffe0b2;
-                        border-color: #f57c00;
-                        color: #f57c00;
-                    }
-                """)
-                match_btn.setToolTip("智能匹配角色参考图\n自动从角色库搜索匹配")
-                match_btn.clicked.connect(lambda checked=False, r=row: self.auto_match_characters(r))
-                ref_layout.addWidget(match_btn)
-            
-            # 手动添加按钮（如果未满3张）
-            if ref_count < 3:
-                add_more_btn = QPushButton("+\n添加")
-                add_more_btn.setFixedSize(80, 80)
-                add_more_btn.setStyleSheet("""
-                    QPushButton {
-                        background-color: #e3f2fd;
-                        border: 2px dashed #1976d2;
-                        border-radius: 4px;
-                        color: #1976d2;
-                        font-size: 12px;
-                        font-weight: bold;
-                    }
-                    QPushButton:hover {
-                        background-color: #bbdefb;
-                    }
-                """)
-                add_more_btn.clicked.connect(lambda checked=False, r=row: self.manage_reference_images(r))
-                ref_layout.addWidget(add_more_btn)
-            
-            ref_layout.addStretch()
-            self.prompt_table.setCellWidget(row, 3, ref_container)
-            
-            # 调整行高以适应内容
-            self.prompt_table.resizeRowToContents(row)
-            
-            # 列4: 状态
-            status_item = QTableWidgetItem(data['status'])
-            status_item.setFlags(status_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self.update_status_style(status_item, data['status'])
-            self.prompt_table.setItem(row, 4, status_item)
-            
-            # 列5: 生成图片
-            image_item = QTableWidgetItem()
-            image_item.setFlags(image_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            image_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.prompt_table.setItem(row, 5, image_item)
-            # 在设置表格项后再更新图片显示，避免覆盖
-            self.update_image_display(row, data)
+                original_img_item.setText("[上传]")
+                original_img_item.setForeground(QColor("#1976d2"))
+                original_img_item.setToolTip("双击上传原始图片")
+            self.prompt_table.setItem(row, 1, original_img_item)
+        
+        # 列2: 首帧提示词
+        prompt_item = QTableWidgetItem(data['prompt'])
+        prompt_item.setToolTip("双击此处编辑提示词")
+        prompt_item.setFlags(prompt_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        prompt_item.setTextAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.prompt_table.setItem(row, 2, prompt_item)
+        
+        # 列3: 视频提示词（新增）- 可编辑文本框
+        video_prompt = data.get('video_prompt', '')
+        video_prompt_item = QTableWidgetItem(video_prompt)
+        video_prompt_item.setToolTip("双击此处编辑视频提示词")
+        # 设置为可编辑
+        video_prompt_item.setFlags(video_prompt_item.flags() | Qt.ItemFlag.ItemIsEditable)
+        video_prompt_item.setTextAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        self.prompt_table.setItem(row, 3, video_prompt_item)
+        
+        # 列4: 参考图（1-5张）
+        ref_images = data.get('reference_images', [])
+        ref_count = len(ref_images)
+        
+        # 创建参考图容器（总是使用Widget，包含缩略图和按钮）
+        ref_container = QWidget()
+        ref_layout = QHBoxLayout(ref_container)
+        ref_layout.setContentsMargins(5, 5, 5, 5)
+        ref_layout.setSpacing(5)
+        
+        if THUMBNAIL_WIDGETS_AVAILABLE and ref_count > 0:
+            # 显示最多5张缩略图
+            for i, img_path in enumerate(ref_images[:5]):
+                thumbnail = ThumbnailLabel(img_path, size=(80, 80))
+                thumbnail.clicked.connect(lambda checked=False, r=row: self.manage_reference_images(r))
+                ref_layout.addWidget(thumbnail)
+        
+        # 智能匹配按钮（总是显示）
+        if SMART_MATCHER_AVAILABLE and CHARACTER_LIBRARY_AVAILABLE:
+            match_btn = QPushButton("🔍\n自动匹配")
+            match_btn.setFixedSize(80, 80)
+            match_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #fff3e0;
+                    border: 2px solid #ff9800;
+                    border-radius: 4px;
+                    color: #ff9800;
+                    font-size: 11px;
+                    font-weight: bold;
+                }
+                QPushButton:hover {
+                    background-color: #ffe0b2;
+                    border-color: #f57c00;
+                    color: #f57c00;
+                }
+            """)
+            match_btn.setToolTip("智能匹配角色参考图\n自动从角色库搜索匹配")
+            match_btn.clicked.connect(lambda checked=False, r=row: self.auto_match_characters(r))
+            ref_layout.addWidget(match_btn)
+        
+        # 手动添加按钮（如果未满5张）
+        if ref_count < 5:
+            add_more_btn = QPushButton("+\n添加")
+            add_more_btn.setFixedSize(80, 80)
+            add_more_btn.setStyleSheet("""
+                QPushButton {
+                    background-color: #e3f2fd;
+                    border: 2px dashed #1976d2;
+                    border-radius: 4px;
+                    color: #1976d2;
+                    font-size: 12px;
+                    font-weight: bold;
+                }
+                QPushButton:hover {
+                    background-color: #bbdefb;
+                }
+            """)
+            add_more_btn.clicked.connect(lambda checked=False, r=row: self.manage_reference_images(r))
+            ref_layout.addWidget(add_more_btn)
+        
+        ref_layout.addStretch()
+        self.prompt_table.setCellWidget(row, 4, ref_container)
+        
+        # 调整行高以适应内容
+        self.prompt_table.resizeRowToContents(row)
+        
+        # 列5: 状态
+        status_item = QTableWidgetItem(data['status'])
+        status_item.setFlags(status_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        self.update_status_style(status_item, data['status'])
+        self.prompt_table.setItem(row, 5, status_item)
+        
+        # 列6: 生成图片
+        image_item = QTableWidgetItem()
+        image_item.setFlags(image_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        image_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.prompt_table.setItem(row, 6, image_item)
+        # 在设置表格项后再更新图片显示，避免覆盖
+        self.update_image_display(row, data)
     
     def update_status_style(self, item, status):
         """更新状态列样式"""
@@ -3380,132 +4384,208 @@ class MainWindow(QMainWindow):
     
     def update_image_display(self, row, data):
         """更新图片显示"""
-        item = self.prompt_table.item(row, 3)
-        if not item:
-            return
-            
         if data['status'] == '成功':
-            # 加载缩略图
+            # 加载缩略图（使用ThumbnailLabel，支持hover）
             self.load_and_set_thumbnail(row, data['number'])
         elif data['status'] == '下载中':
             # 显示下载中状态
-            item.setText("📥 下载中...")
-            item.setIcon(QIcon())
-            item.setToolTip("图片正在下载中，请稍候...")
-            item.setForeground(QColor("#1976d2"))
+            text_label = QLabel("📥 下载中...")
+            text_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            text_label.setStyleSheet("color: #1976d2; font-weight: bold;")
+            text_label.setToolTip("图片正在下载中，请稍候...")
+            self.prompt_table.setCellWidget(row, 6, text_label)
         elif data['status'] == '失败':
             # 显示详细的失败信息
             error_msg = data.get('error_msg', '生成失败')
             # 简化错误信息，保留关键部分
             if len(error_msg) > 100:
-                # 截取关键错误信息
                 error_msg = error_msg[:100] + "..."
             
-            item.setText(f"❌ 失败:\n{error_msg}")
-            item.setToolTip(data.get('error_msg', '生成失败'))  # 完整错误信息作为提示
-            item.setForeground(QColor("#d32f2f"))
-            item.setIcon(QIcon())  # 清除图标
+            text_label = QLabel(f"❌ 失败:\n{error_msg}")
+            text_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            text_label.setStyleSheet("color: #d32f2f;")
+            text_label.setToolTip(data.get('error_msg', '生成失败'))
+            text_label.setWordWrap(True)
+            self.prompt_table.setCellWidget(row, 6, text_label)
         else:
-            # 其他状态（等待中、生成中等）
-            item.setText("")
-            item.setIcon(QIcon())  # 清除图标
-            item.setToolTip("")
+            # 其他状态（等待中、生成中等）- 清空单元格
+            self.prompt_table.setCellWidget(row, 6, None)
+            # 确保item存在
+            item = self.prompt_table.item(row, 6)
+            if item:
+                item.setText("")
+                item.setIcon(QIcon())
+                item.setToolTip("")
     
     def load_and_set_thumbnail(self, row, image_number):
-        """从本地文件加载并设置缩略图"""
-        item = self.prompt_table.item(row, 3)
-        if not item:
-            return
-            
+        """从本地文件加载并设置缩略图（使用ThumbnailLabel支持hover预览）"""
         try:
             # 检查保存路径是否设置
             if not self.save_path:
-                item.setText("路径未设置")
-                item.setToolTip("请先在设置中心配置保存路径")
-                item.setForeground(QColor("#ff9800"))
+                # 显示文本提示
+                text_label = QLabel("路径未设置")
+                text_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                text_label.setStyleSheet("color: #ff9800;")
+                text_label.setToolTip("请先在设置中心配置保存路径")
+                self.prompt_table.setCellWidget(row, 6, text_label)
                 return
             
-            # 获取实际文件名
+            # 获取实际文件名（支持多张图片）
             data = self.prompt_table_data[row] if row < len(self.prompt_table_data) else None
-            actual_filename = data.get('actual_filename') if data else None
+            actual_filenames = data.get('actual_filenames', [data.get('actual_filename')]) if data else []
             
-            if actual_filename:
-                # 使用保存的实际文件名
-                filename = actual_filename
-                file_path = os.path.join(self.save_path, filename)
-            else:
+            # 过滤None值
+            actual_filenames = [f for f in actual_filenames if f]
+            
+            if not actual_filenames:
                 # 使用基础文件名（向后兼容）
-                filename = f"{image_number}.png"
-                file_path = os.path.join(self.save_path, filename)
+                actual_filenames = [f"{image_number}.png"]
+            
+            # 使用第一张图片作为显示
+            filename = actual_filenames[0]
+            file_path = os.path.join(self.save_path, filename)
             
             # 检查文件是否存在
             if not os.path.exists(file_path):
-                item.setText("文件未找到")
-                item.setToolTip(f"本地图片文件不存在: {filename}")
-                item.setForeground(QColor("#ff9800"))
+                # 显示文本提示
+                text_label = QLabel("文件未找到")
+                text_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                text_label.setStyleSheet("color: #ff9800;")
+                text_label.setToolTip(f"本地图片文件不存在: {filename}")
+                self.prompt_table.setCellWidget(row, 6, text_label)
                 return
             
-            # 从本地文件加载图片
-            pixmap = QPixmap(file_path)
-            
-            if not pixmap.isNull():
-                # 缩放为缩略图大小
-                thumbnail = pixmap.scaled(180, 180, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+            # 使用ThumbnailLabel显示缩略图（支持hover预览）
+            if THUMBNAIL_WIDGETS_AVAILABLE:
+                thumbnail = ThumbnailLabel(file_path, size=(120, 120))
+                # 双击查看大图
+                thumbnail.clicked.connect(lambda checked=False, r=row: self.on_table_cell_double_clicked(r, 6))
                 
-                # 设置图标
-                item.setIcon(QIcon(thumbnail))
-                item.setText("")
-                item.setToolTip("双击查看大图")
-                logging.info(f"缩略图加载成功: {filename}")
+                # 创建容器居中显示
+                container = QWidget()
+                layout = QVBoxLayout(container)
+                layout.setContentsMargins(0, 0, 0, 0)
+                layout.setSpacing(2)
+                layout.addWidget(thumbnail, alignment=Qt.AlignmentFlag.AlignCenter)
+                
+                # 如果有多张图片，显示数量标识
+                if len(actual_filenames) > 1:
+                    count_label = QLabel(f"📸 共{len(actual_filenames)}张")
+                    count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    count_label.setStyleSheet("""
+                        background-color: #1976d2;
+                        color: white;
+                        border-radius: 3px;
+                        padding: 2px 8px;
+                        font-size: 11px;
+                        font-weight: bold;
+                    """)
+                    count_label.setToolTip(f"点击查看全部{len(actual_filenames)}张图片")
+                    layout.addWidget(count_label, alignment=Qt.AlignmentFlag.AlignCenter)
+                
+                self.prompt_table.setCellWidget(row, 6, container)
+                logging.info(f"缩略图加载成功（支持hover）: {filename}（共{len(actual_filenames)}张）")
             else:
-                item.setText("格式错误")
-                item.setToolTip(f"图片格式无法识别: {filename}")
-                item.setForeground(QColor("#d32f2f"))
+                # 降级：使用QIcon方式
+                item = self.prompt_table.item(row, 6)
+                if not item:
+                    return
+                    
+                pixmap = QPixmap(file_path)
+                if not pixmap.isNull():
+                    thumbnail_pixmap = pixmap.scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+                    item.setIcon(QIcon(thumbnail_pixmap))
+                    item.setText("")
+                    item.setToolTip("双击查看大图")
+                    logging.info(f"缩略图加载成功: {filename}")
+                else:
+                    item.setText("格式错误")
+                    item.setToolTip(f"图片格式无法识别: {filename}")
+                    item.setForeground(QColor("#d32f2f"))
             
         except Exception as e:
             error_msg = f"本地缩略图加载失败: {str(e)}"
             logging.error(error_msg)
-            item.setText("加载失败")
-            item.setToolTip(error_msg)
-            item.setIcon(QIcon())  # 清除图标
-            item.setForeground(QColor("#d32f2f"))
+            # 显示错误提示
+            text_label = QLabel("加载失败")
+            text_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            text_label.setStyleSheet("color: #d32f2f;")
+            text_label.setToolTip(error_msg)
+            self.prompt_table.setCellWidget(row, 6, text_label)
     
     def add_prompt(self):
         """添加新提示词"""
         try:
+            # 日志记录
+            logging.info("=== 添加新提示词 ===")
+            
+            # 检查必要的属性是否初始化
+            if not hasattr(self, 'prompt_table_data'):
+                logging.error("prompt_table_data 未初始化")
+                QMessageBox.critical(self, "错误", "数据结构未初始化，请重启程序")
+                return
+            
+            if not hasattr(self, 'prompt_table'):
+                logging.error("prompt_table 未初始化")
+                QMessageBox.critical(self, "错误", "表格未初始化，请重启程序")
+                return
+            
             # 生成新编号
             max_number = 0
             for data in self.prompt_table_data:
                 try:
-                    num = int(data['number'])
+                    num = int(data.get('number', 0))
                     max_number = max(max_number, num)
-                except ValueError:
-                    pass
+                except (ValueError, TypeError) as e:
+                    logging.warning(f"解析编号失败: {e}")
+                    continue
             
             new_number = str(max_number + 1)
+            logging.info(f"生成新编号: {new_number}")
             
-            # 添加新行数据
+            # 添加新行数据（包含所有必要的字段）
             new_data = {
                 'number': new_number,
+                'group_number': f'G{new_number}',
                 'prompt': '新提示词',
+                'video_prompt': '',
                 'status': '等待中',
                 'image_url': '',
-                'error_msg': ''
+                'error_msg': '',
+                'original_image': None,
+                'reference_images': []
             }
             
+            logging.info(f"添加新数据: {new_data}")
             self.prompt_table_data.append(new_data)
+            
+            # 刷新表格
+            logging.info("开始刷新表格...")
             self.refresh_prompt_table()
+            logging.info("表格刷新完成")
+            
+            # 更新统计
+            logging.info("更新统计...")
             self.update_prompt_stats()
+            logging.info("统计更新完成")
             
             # 自动选中新添加的行
             new_row = len(self.prompt_table_data) - 1
-            self.prompt_table.selectRow(new_row)
+            logging.info(f"选中新行: {new_row}")
             
-            # 使用QTimer延迟编辑，确保表格完全更新后再开始编辑
-            QTimer.singleShot(100, lambda: self.edit_new_prompt_item(new_row))
+            try:
+                self.prompt_table.selectRow(new_row)
+                # 使用QTimer延迟编辑，确保表格完全更新后再开始编辑
+                QTimer.singleShot(100, lambda: self.edit_new_prompt_item(new_row))
+            except Exception as select_error:
+                logging.error(f"选中行失败（非致命错误）: {select_error}")
+            
+            logging.info("添加提示词完成")
             
         except Exception as e:
-            QMessageBox.critical(self, "错误", f"添加提示词失败: {str(e)}")
+            error_msg = f"添加提示词失败: {str(e)}"
+            logging.error(error_msg, exc_info=True)
+            QMessageBox.critical(self, "错误", error_msg)
     
     def edit_new_prompt_item(self, row):
         """延迟编辑新添加的提示词项"""
@@ -3547,30 +4627,46 @@ class MainWindow(QMainWindow):
     
     def on_table_cell_changed(self, row, column):
         """表格单元格内容改变"""
-        if 0 <= row < len(self.prompt_table_data):
-            item = self.prompt_table.item(row, column)
-            if item:
-                if column == 0:  # 编号列
-                    self.prompt_table_data[row]['number'] = item.text().strip()
-                elif column == 1:  # 提示词列
-                    old_prompt = self.prompt_table_data[row]['prompt']
-                    new_prompt = item.text().strip()
-                    self.prompt_table_data[row]['prompt'] = new_prompt
-                    
-                    # 更新提示词编号映射
-                    if old_prompt in self.prompt_numbers:
-                        number = self.prompt_numbers.pop(old_prompt)
-                        self.prompt_numbers[new_prompt] = number
-                    
-                    # 设置工具提示显示完整内容
-                    item.setToolTip(new_prompt)
-                    
-                    # 调整行高以适应新内容
-                    self.prompt_table.resizeRowToContents(row)
-                    
-                    # 如果文本很长，确保表格能正确显示
-                    if len(new_prompt) > 100:  # 长文本时强制刷新
-                        self.prompt_table.viewport().update()
+        try:
+            if 0 <= row < len(self.prompt_table_data):
+                item = self.prompt_table.item(row, column)
+                if item:
+                    if column == 0:  # 组编号列
+                        self.prompt_table_data[row]['group_number'] = item.text().strip()
+                    elif column == 2:  # 首帧提示词列
+                        old_prompt = self.prompt_table_data[row]['prompt']
+                        new_prompt = item.text().strip()
+                        self.prompt_table_data[row]['prompt'] = new_prompt
+                        
+                        # 更新提示词编号映射
+                        if old_prompt in self.prompt_numbers:
+                            number = self.prompt_numbers.pop(old_prompt)
+                            self.prompt_numbers[new_prompt] = number
+                        
+                        # 设置工具提示显示完整内容
+                        item.setToolTip(new_prompt)
+                        
+                        # 调整行高以适应新内容
+                        self.prompt_table.resizeRowToContents(row)
+                        
+                        # 如果文本很长，确保表格能正确显示
+                        if len(new_prompt) > 100:  # 长文本时强制刷新
+                            self.prompt_table.viewport().update()
+                            
+                    elif column == 3:  # 视频提示词列
+                        new_video_prompt = item.text().strip()
+                        self.prompt_table_data[row]['video_prompt'] = new_video_prompt
+                        # 设置工具提示显示完整内容
+                        item.setToolTip(new_video_prompt)
+                        
+                        # 调整行高以适应新内容
+                        self.prompt_table.resizeRowToContents(row)
+                        
+                        # 如果文本很长，确保表格能正确显示
+                        if len(new_video_prompt) > 100:  # 长文本时强制刷新
+                            self.prompt_table.viewport().update()
+        except Exception as e:
+            logging.error(f"表格单元格改变处理失败 (行={row}, 列={column}): {e}", exc_info=True)
     
     def show_original_image(self, row):
         """显示原始图片大图预览"""
@@ -3591,6 +4687,84 @@ class MainWindow(QMainWindow):
                 except Exception as e:
                     logging.error(f"显示原始图片失败: {e}", exc_info=True)
                     QMessageBox.critical(self, "错误", f"显示原始图片失败：\n{str(e)}")
+    
+    def manage_original_image(self, row):
+        """管理原始图片（查看/替换）"""
+        if 0 <= row < len(self.prompt_table_data):
+            data = self.prompt_table_data[row]
+            image_path = data.get('original_image')
+            
+            # 创建操作菜单
+            if image_path:
+                # 如果已有图片，提供查看和替换选项
+                msg_box = QMessageBox(self)
+                msg_box.setWindowTitle("原始图片管理")
+                msg_box.setText(f"当前图片：{Path(image_path).name}\n\n请选择操作：")
+                btn_view = msg_box.addButton("👁️ 查看图片", QMessageBox.ButtonRole.ActionRole)
+                btn_replace = msg_box.addButton("🔄 替换图片", QMessageBox.ButtonRole.ActionRole)
+                msg_box.addButton("❌ 取消", QMessageBox.ButtonRole.RejectRole)
+                msg_box.exec()
+                
+                clicked = msg_box.clickedButton()
+                
+                if clicked == btn_view:
+                    # 查看图片
+                    self.show_original_image(row)
+                    
+                elif clicked == btn_replace:
+                    # 替换图片
+                    self.upload_original_image(row)
+                    
+            else:
+                # 如果没有图片，直接上传
+                self.upload_original_image(row)
+    
+    def upload_original_image(self, row):
+        """上传原始图片"""
+        if 0 <= row < len(self.prompt_table_data):
+            data = self.prompt_table_data[row]
+            
+            # 选择图片文件
+            file_path, _ = QFileDialog.getOpenFileName(
+                self,
+                "选择原始图片",
+                "",
+                "图片文件 (*.png *.jpg *.jpeg *.bmp *.gif *.webp);;所有文件 (*.*)"
+            )
+            
+            if not file_path:
+                return
+            
+            try:
+                # 确保 original_frames 目录存在
+                original_frames_dir = Path("original_frames")
+                original_frames_dir.mkdir(exist_ok=True)
+                
+                # 生成新文件名
+                import datetime
+                timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                group_number = data.get('group_number', data.get('number', 'unknown'))
+                ext = Path(file_path).suffix
+                new_filename = f"manual_{group_number}_{timestamp}{ext}"
+                new_path = original_frames_dir / new_filename
+                
+                # 复制文件
+                import shutil
+                shutil.copy2(file_path, new_path)
+                
+                # 更新数据
+                data['original_image'] = str(new_path)
+                
+                logging.info(f"已上传原始图片: {new_path}")
+                
+                # 刷新表格
+                self.refresh_prompt_table()
+                
+                QMessageBox.information(self, "成功", f"原始图片已上传并保存到：\n{new_path}")
+                
+            except Exception as e:
+                logging.error(f"上传原始图片失败: {e}", exc_info=True)
+                QMessageBox.critical(self, "错误", f"上传失败：\n{str(e)}")
     
     def batch_auto_match(self):
         """批量自动匹配所有提示词"""
@@ -3668,7 +4842,7 @@ class MainWindow(QMainWindow):
                     progress_dialog.add_log(f"[{group_number}] 🔍 正在匹配: {prompt_text[:40]}...")
                     QApplication.processEvents()
                     
-                    matches = matcher.match_prompt(prompt_text, max_results=3)
+                    matches = matcher.match_prompt(prompt_text, max_results=5)
                     
                     if not matches:
                         progress_dialog.update_progress(
@@ -3690,8 +4864,8 @@ class MainWindow(QMainWindow):
                             # 更新使用统计
                             library.increment_character_usage(character.name)
                         
-                        # 最多3张
-                        if len(image_paths) >= 3:
+                        # 最多5张
+                        if len(image_paths) >= 5:
                             break
                     
                     if image_paths:
@@ -3767,9 +4941,23 @@ class MainWindow(QMainWindow):
                 library = get_character_library()
                 matcher = SmartMatcher(library)
                 
+                # 显示进度提示
+                from PyQt6.QtWidgets import QProgressDialog
+                from PyQt6.QtCore import Qt
+                progress = QProgressDialog("正在智能匹配角色...", "取消", 0, 0, self)
+                progress.setWindowTitle("匹配中")
+                progress.setWindowModality(Qt.WindowModality.WindowModal)
+                progress.setMinimumDuration(0)
+                progress.setCancelButton(None)  # 不显示取消按钮
+                progress.show()
+                QApplication.processEvents()
+                
                 # 执行匹配
                 logging.info(f"开始智能匹配: 行{row+1}, 提示词: {prompt_text[:50]}...")
-                matches = matcher.match_prompt(prompt_text, max_results=3)
+                try:
+                    matches = matcher.match_prompt(prompt_text, max_results=5)
+                finally:
+                    progress.close()
                 
                 if not matches:
                     QMessageBox.information(
@@ -3826,6 +5014,33 @@ class MainWindow(QMainWindow):
                 logging.error(f"自动匹配失败: {e}", exc_info=True)
                 QMessageBox.critical(self, "错误", f"自动匹配失败：\n{str(e)}")
     
+    def update_generated_images(self, row, new_image_paths):
+        """
+        更新生成图片列表（画廊对话框中用户删除或重新排序后）
+        
+        Args:
+            row: 表格行号
+            new_image_paths: 新的图片路径列表
+        """
+        if 0 <= row < len(self.prompt_table_data):
+            data = self.prompt_table_data[row]
+            
+            # 提取文件名列表
+            new_filenames = [os.path.basename(path) for path in new_image_paths]
+            
+            # 更新数据
+            data['actual_filenames'] = new_filenames
+            
+            # 如果没有图片了，更新状态
+            if not new_filenames:
+                data['status'] = '等待中'
+                data['image_url'] = ''
+            
+            # 刷新表格显示
+            self.refresh_prompt_table()
+            
+            logging.info(f"已更新第{row+1}行的生成图片列表: {len(new_filenames)}张")
+    
     def manage_reference_images(self, row):
         """管理参考图"""
         if 0 <= row < len(self.prompt_table_data):
@@ -3870,9 +5085,15 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, "错误", f"管理参考图失败：\n{str(e)}")
     
     def on_table_cell_double_clicked(self, row, column):
-        """表格单元格双击（适应新的6列结构）"""
-        if column == 1:  # 原始图片列
-            self.show_original_image(row)
+        """表格单元格双击（适应新的7列结构）"""
+        if column == 0:  # 组编号列
+            # 允许直接编辑
+            self.prompt_table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked)
+            self.prompt_table.editItem(self.prompt_table.item(row, column))
+            self.prompt_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        
+        elif column == 1:  # 原始图片列
+            self.manage_original_image(row)
         
         elif column == 2:  # 首帧提示词列
             if 0 <= row < len(self.prompt_table_data):
@@ -3895,16 +5116,54 @@ class MainWindow(QMainWindow):
                         # 刷新表格显示
                         self.refresh_prompt_table()
         
-        elif column == 3:  # 参考图列
+        elif column == 3:  # 视频提示词列 - 允许直接编辑
+            # 临时启用编辑功能
+            self.prompt_table.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked)
+            self.prompt_table.editItem(self.prompt_table.item(row, column))
+            # 编辑完成后恢复禁用状态（通过itemChanged信号处理）
+            self.prompt_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        
+        elif column == 4:  # 参考图列
             self.manage_reference_images(row)
         
-        elif column == 5:  # 生成图片列
+        elif column == 6:  # 生成图片列（修改：从列5改为列6）
             if 0 <= row < len(self.prompt_table_data):
                 data = self.prompt_table_data[row]
                 if data['status'] == '成功':
-                    # 打开图片查看对话框（从本地文件加载）
-                    dialog = ImageViewDialog(data.get('number', data.get('group_number', '')), data['prompt'], self.save_path, self)
-                    dialog.exec()
+                    # 获取所有生成的图片文件名
+                    filenames = data.get('actual_filenames', [])
+                    
+                    if filenames:
+                        # 构建完整路径
+                        image_paths = [
+                            os.path.join(self.save_path, f) 
+                            for f in filenames
+                            if os.path.exists(os.path.join(self.save_path, f))
+                        ]
+                        
+                        if not image_paths:
+                            QMessageBox.warning(self, "提示", "找不到生成的图片文件。")
+                            return
+                        
+                        # 使用画廊对话框（如果可用）
+                        if GALLERY_DIALOG_AVAILABLE:
+                            dialog = ImageGalleryDialog(image_paths, parent=self)
+                            # 连接信号：如果用户删除或重新排序了图片，更新数据
+                            dialog.images_changed.connect(
+                                lambda new_paths, r=row: self.update_generated_images(r, new_paths)
+                            )
+                            dialog.exec()
+                        else:
+                            # 回退到旧版对话框
+                            dialog = ImageViewDialog(
+                                data.get('number', data.get('group_number', '')), 
+                                data['prompt'], 
+                                self.save_path, 
+                                self
+                            )
+                            dialog.exec()
+                    else:
+                        QMessageBox.warning(self, "提示", "没有生成的图片。")
     
     def get_image_data_map(self):
         """获取所有图片数据映射"""
@@ -3937,41 +5196,157 @@ class MainWindow(QMainWindow):
         
         return image_names
     
+    def _convert_reference_to_data(self, reference_images):
+        """
+        将参考图列表转换为API需要的图片数据格式
+        
+        Args:
+            reference_images: List[str] - 图片路径列表
+            
+        Returns:
+            List[Dict] - 图片数据列表 [{'name': '图片名', 'path': '路径', 'url': ''}]
+        """
+        image_data_list = []
+        
+        for idx, img_path in enumerate(reference_images):
+            if not img_path or not os.path.exists(img_path):
+                logging.warning(f"参考图路径无效或不存在: {img_path}")
+                continue
+            
+            # 提取文件名（不含扩展名）
+            filename = os.path.basename(img_path)
+            name_without_ext = os.path.splitext(filename)[0]
+            
+            image_data = {
+                'name': name_without_ext,
+                'path': img_path,
+                'url': ''  # 本地文件，不需要URL
+            }
+            
+            image_data_list.append(image_data)
+            logging.info(f"  📎 参考图 {idx+1}: {filename}")
+        
+        return image_data_list
+    
+    def _validate_reference_images(self, reference_images):
+        """
+        验证参考图有效性
+        
+        Args:
+            reference_images: List[str] - 图片路径列表
+            
+        Returns:
+            Tuple[List[str], List[str]] - (有效图片列表, 无效图片信息列表)
+        """
+        valid_images = []
+        invalid_images = []
+        
+        for img_path in reference_images:
+            if not img_path:
+                continue
+            
+            # 检查文件存在
+            if not os.path.exists(img_path):
+                invalid_images.append(f"{os.path.basename(img_path)} (文件不存在)")
+                continue
+            
+            # 检查文件大小
+            try:
+                file_size = os.path.getsize(img_path)
+                if file_size > 10 * 1024 * 1024:  # 超过10MB
+                    invalid_images.append(f"{os.path.basename(img_path)} (文件过大: {file_size//1024//1024}MB)")
+                    continue
+                
+                # 检查图片格式
+                from PIL import Image
+                with Image.open(img_path) as img:
+                    img.verify()  # 验证图片完整性
+                
+                valid_images.append(img_path)
+                
+            except Exception as e:
+                invalid_images.append(f"{os.path.basename(img_path)} (格式错误: {str(e)[:30]})")
+        
+        return valid_images, invalid_images
+    
+    def _get_from_image_library(self, prompt, image_data_map):
+        """
+        从图片库获取图片数据（旧系统）
+        
+        Args:
+            prompt: str - 提示词
+            image_data_map: Dict - 图片数据映射
+            
+        Returns:
+            List[Dict] - 图片数据列表
+        """
+        image_names = self.extract_image_names(prompt)
+        image_data_list = []
+        
+        for name in image_names:
+            if name in image_data_map:
+                image_data_list.append(image_data_map[name])
+                logging.info(f"  📚 图片库: {name}")
+            else:
+                logging.warning(f"  ⚠️ 未找到图片数据: {name}")
+        
+        return image_data_list
+    
     def start_generation(self):
         """开始生成图片"""
+        logging.info("=" * 80)
+        logging.info("🚀 START_GENERATION 被调用")
+        logging.info("=" * 80)
+        
         # 检查配置
+        logging.info(f"检查配置 - API密钥: {'已配置' if self.api_key else '未配置'}")
         if not self.api_key:
+            logging.warning("API密钥未配置，终止生成")
             QMessageBox.warning(self, "配置不完整", "请先在设置中心配置API密钥")
             return
         
+        logging.info(f"检查配置 - 保存路径: {self.save_path if self.save_path else '未配置'}")
         if not self.save_path:
+            logging.warning("保存路径未配置，终止生成")
             QMessageBox.warning(self, "配置不完整", "请先在设置中心设置保存路径")
             return
         
         # 检查是否有提示词
+        logging.info(f"检查提示词 - 表格数据行数: {len(self.prompt_table_data)}")
         if not self.prompt_table_data:
+            logging.warning("没有提示词数据，终止生成")
             QMessageBox.warning(self, "提示", "请先添加提示词或导入CSV文件")
             return
         
+        logging.info("保存配置...")
         self.save_config()
+        logging.info("配置保存完成")
         
         # 获取提示词 - 只处理等待中的提示词
+        logging.info("开始筛选等待中的提示词...")
         prompts = []
         original_prompts = []
         
         # 只获取状态为'等待中'的提示词
-        for data in self.prompt_table_data:
-            if data.get('status', '等待中') == '等待中':
+        for idx, data in enumerate(self.prompt_table_data):
+            status = data.get('status', '等待中')
+            logging.info(f"  行{idx}: 状态={status}, 提示词={data.get('prompt', '')[:50]}...")
+            if status == '等待中':
                 prompts.append(data['prompt'])
                 original_prompts.append(data['prompt'])
         
+        logging.info(f"筛选完成 - 等待中的提示词数量: {len(prompts)}")
+        
         # 检查是否有需要生成的提示词
         if not prompts:
+            logging.warning("没有等待中的提示词，终止生成")
             QMessageBox.information(self, "提示", "没有需要生成的新提示词！\n\n所有提示词都已生成完成或正在生成中。")
             return
             
         # 刷新表格显示
+        logging.info("刷新表格显示...")
         self.refresh_prompt_table()
+        logging.info("表格刷新完成")
         
         # 添加风格提示词和图片比例
         style_content = ""
@@ -4020,25 +5395,101 @@ class MainWindow(QMainWindow):
         logging.info(f"预计性能提升: {min(len(prompts), self.max_concurrent_tasks)}x")
         
         # 获取图片数据映射
-        image_data_map = self.get_image_data_map()
+        logging.info("获取图片数据映射...")
+        try:
+            image_data_map = self.get_image_data_map()
+            logging.info(f"图片数据映射获取成功，包含 {len(image_data_map)} 个图片")
+        except Exception as e:
+            logging.error(f"获取图片数据映射失败: {e}", exc_info=True)
+            QMessageBox.critical(self, "错误", f"获取图片数据失败: {str(e)}")
+            return
         
-        # 为每个提示词创建异步任务
+        # 设置生成状态
+        self.generation_in_progress = True
+        self.generation_paused = False
+        self.pending_generation_tasks = []
+        
+        # 启用暂停按钮，禁用恢复按钮
+        self.pause_generation_button.setEnabled(True)
+        self.resume_generation_button.setEnabled(False)
+        self.generate_button.setEnabled(False)
+        
+        # 为每个提示词创建任务
+        logging.info(f"开始为 {len(prompts)} 个提示词创建任务...")
         for i, prompt in enumerate(prompts):
-            # 从提示词中提取图片名称
-            image_names = self.extract_image_names(prompt)
+            logging.info(f"--- 处理提示词 {i+1}/{len(prompts)} ---")
+            logging.info(f"提示词内容: {prompt[:100]}...")
             
-            # 获取对应的图片数据
+            # 获取对应的行数据
+            original_prompt = original_prompts[i]
+            row_data = None
+            for data in self.prompt_table_data:
+                if data['prompt'] == original_prompt and data['status'] == '等待中':
+                    row_data = data
+                    break
+            
+            # 获取参考图（优先级1：任务专属参考图）
             image_data_list = []
-            for name in image_names:
-                if name in image_data_map:
-                    image_data_list.append(image_data_map[name])
+            reference_images = row_data.get('reference_images', []) if row_data else []
+            
+            try:
+                if reference_images:
+                    logging.info(f"🎨 检测到任务专属参考图: {len(reference_images)} 张")
+                    
+                    # 验证参考图
+                    valid_refs, invalid_refs = self._validate_reference_images(reference_images)
+                    
+                    if invalid_refs:
+                        logging.warning(f"⚠️ 发现无效参考图: {invalid_refs}")
+                    
+                    if valid_refs:
+                        # 使用有效的参考图
+                        image_data_list = self._convert_reference_to_data(valid_refs)
+                        logging.info(f"✅ 使用任务专属参考图: {len(valid_refs)}/{len(reference_images)} 张有效")
+                    else:
+                        # 所有参考图都无效，降级到图片库
+                        logging.warning(f"⚠️ 参考图全部无效，降级使用图片库")
+                        image_data_list = self._get_from_image_library(prompt, image_data_map)
+                else:
+                    # 无专属参考图，使用图片库（优先级2：图片库系统）
+                    logging.info(f"ℹ️ 无专属参考图，使用图片库系统")
+                    image_data_list = self._get_from_image_library(prompt, image_data_map)
+                    
+            except Exception as e:
+                # 异常时降级到图片库
+                logging.error(f"❌ 处理参考图失败: {e}，降级使用图片库")
+                try:
+                    image_data_list = self._get_from_image_library(prompt, image_data_map)
+                except Exception as e2:
+                    logging.error(f"❌ 图片库也失败: {e2}，使用空列表")
+                    image_data_list = []
+            
+            # 总结使用的参考图
+            if image_data_list:
+                logging.info(f"📸 最终使用参考图数量: {len(image_data_list)}")
+            else:
+                logging.info(f"📸 无参考图")
             
             # 获取对应的编号
-            original_prompt = original_prompts[i]
             number = self.prompt_numbers.get(original_prompt, str(i + 1))
+            logging.info(f"编号: {number}")
             
-            # 创建异步任务
-            self.run_async_worker(prompt, image_data_list, number, i, original_prompt)
+            # 创建任务对象
+            task = {
+                'prompt': prompt,
+                'image_data_list': image_data_list,
+                'number': number,
+                'idx': i,
+                'original_prompt': original_prompt
+            }
+            self.pending_generation_tasks.append(task)
+        
+        # 开始处理第一个任务
+        self._continue_pending_generation()
+        
+        logging.info("=" * 80)
+        logging.info("所有任务已创建完成，开始处理")
+        logging.info("=" * 80)
     
     def start_regenerate_selected(self):
         """重新生成选中的提示词"""
@@ -4287,14 +5738,20 @@ class MainWindow(QMainWindow):
         self.refresh_prompt_table()
     
     def handle_success(self, prompt, image_url, number, index, original_prompt):
-        """处理成功"""
+        """处理成功（支持多张图片）"""
+        # 解析多个图片URL（使用|||分隔符）
+        image_urls = image_url.split("|||") if "|||" in image_url else [image_url]
+        logging.info(f"✅ 收到 {len(image_urls)} 张图片URL")
+        
         # 找到对应的数据行并更新为下载中状态
         actual_number = number  # 默认使用传入的编号
         found = False
         for data in self.prompt_table_data:
             if data['prompt'] == original_prompt:
                 data['status'] = '下载中'
-                data['image_url'] = image_url
+                data['image_url'] = image_url  # 保存所有URL
+                data['image_urls'] = image_urls  # 保存URL列表
+                data['downloaded_files'] = []  # 初始化已下载文件列表
                 data['error_msg'] = ''
                 actual_number = data['number']  # 使用表格中的编号
                 found = True
@@ -4306,9 +5763,24 @@ class MainWindow(QMainWindow):
         # 刷新表格显示（显示下载中状态）
         self.refresh_prompt_table()
         
-        # 自动保存图片（异步下载）
+        # 自动保存所有图片（异步下载）
         if self.save_path:
-            asyncio.create_task(self.download_image_async(image_url, actual_number, original_prompt))
+            # 为每张图片创建下载任务
+            for idx, url in enumerate(image_urls):
+                suffix = f"-{idx+1}" if len(image_urls) > 1 else ""  # 多张图片添加序号
+                try:
+                    loop = self.get_or_create_event_loop()
+                    future = asyncio.run_coroutine_threadsafe(
+                        self.download_image_async(url, f"{actual_number}{suffix}", original_prompt, idx, len(image_urls)),
+                        loop
+                    )
+                    # 添加完成回调
+                    future.add_done_callback(lambda f, op=original_prompt, i=idx, total=len(image_urls): 
+                                            self._handle_download_complete(f, op, i, total))
+                except Exception as e:
+                    logging.error(f"创建下载任务失败: {e}")
+                    if idx == len(image_urls) - 1:  # 只在最后一张失败时标记
+                        self.mark_download_failed(original_prompt, str(e))
         else:
             # 如果没有保存路径，直接设为成功
             self.mark_download_complete(original_prompt)
@@ -4318,6 +5790,49 @@ class MainWindow(QMainWindow):
         
         # 检查是否当前批次全部完成
         self.check_generation_completion()
+    
+    def _handle_download_complete(self, future, original_prompt, image_index, total_images):
+        """处理异步下载完成的回调（支持多张图片）"""
+        try:
+            result = future.result()
+            if result:
+                success, data, idx = result
+                
+                # 找到对应的数据行
+                for row_data in self.prompt_table_data:
+                    if row_data['prompt'] == original_prompt:
+                        if 'downloaded_files' not in row_data:
+                            row_data['downloaded_files'] = []
+                        
+                        if success:
+                            # 成功，data是文件名
+                            logging.info(f"下载完成回调：第{idx+1}/{total_images}张成功，文件名={data}")
+                            row_data['downloaded_files'].append(data)
+                            
+                            # 检查是否所有图片都下载完成
+                            if len(row_data['downloaded_files']) >= total_images:
+                                logging.info(f"所有{total_images}张图片下载完成")
+                                # 使用信号确保在主线程中执行
+                                files_string = "|||".join(row_data['downloaded_files'])
+                                self.download_complete_signal.emit(original_prompt, files_string)
+                        else:
+                            # 失败，data是错误信息
+                            logging.error(f"下载完成回调：第{idx+1}/{total_images}张失败，错误={data}")
+                            # 如果是最后一张失败，或者已经有部分成功
+                            if idx == total_images - 1 or len(row_data['downloaded_files']) > 0:
+                                if row_data['downloaded_files']:
+                                    # 部分成功
+                                    files_string = "|||".join(row_data['downloaded_files'])
+                                    self.download_complete_signal.emit(original_prompt, files_string)
+                                else:
+                                    # 全部失败
+                                    self.download_failed_signal.emit(original_prompt, data)
+                        break
+            else:
+                logging.error(f"下载完成回调：result为None")
+        except Exception as e:
+            logging.error(f"处理下载完成回调时出错: {e}")
+            self.download_failed_signal.emit(original_prompt, str(e))
     
     def get_unique_filename(self, number, save_path):
         """生成不重复的文件名"""
@@ -4337,9 +5852,10 @@ class MainWindow(QMainWindow):
                 return new_filename
             counter += 1
     
-    async def download_image_async(self, image_url, number, original_prompt):
-        """异步下载图片到本地"""
+    async def download_image_async(self, image_url, number, original_prompt, image_index=0, total_images=1):
+        """异步下载图片到本地，返回(success, filename_or_error, image_index)"""
         try:
+            logging.info(f"开始下载第 {image_index+1}/{total_images} 张图片")
             # 确保保存目录存在
             os.makedirs(self.save_path, exist_ok=True)
             
@@ -4361,24 +5877,17 @@ class MainWindow(QMainWindow):
                             async for chunk in response.content.iter_chunked(8192):
                                 await f.write(chunk)
                         
-                        logging.info(f"图片下载成功: {filename}")
-                        logging.info(f"准备调用mark_download_complete，参数: {original_prompt}, 实际文件名: {filename}")
-                        
-                        # 使用信号机制通知主线程，传递实际文件名
-                        try:
-                            self.mark_download_complete(original_prompt, filename)
-                            logging.info(f"直接调用mark_download_complete成功")
-                        except Exception as e:
-                            logging.error(f"直接调用mark_download_complete失败: {e}")
+                        logging.info(f"图片下载成功 ({image_index+1}/{total_images}): {filename}")
+                        return (True, filename, image_index)  # 返回成功、文件名和索引
                     else:
-                        logging.error(f"图片下载失败 - HTTP {response.status}: {image_url}")
-                        QTimer.singleShot(0, lambda: self.mark_download_failed(original_prompt, f"HTTP {response.status}"))
+                        error_msg = f"HTTP {response.status}"
+                        logging.error(f"图片下载失败 - {error_msg}: {image_url}")
+                        return (False, error_msg, image_index)  # 返回失败、错误信息和索引
                         
         except Exception as e:
             error_msg = f"保存图片失败: {str(e)}"
             logging.error(error_msg)
-            from PyQt6.QtCore import QTimer
-            QTimer.singleShot(0, lambda: self.mark_download_failed(original_prompt, error_msg))
+            return (False, error_msg, image_index)  # 返回失败、错误信息和索引
     
     def find_actual_image_file(self, image_number, save_path):
         """查找实际的图片文件名"""
@@ -4396,16 +5905,22 @@ class MainWindow(QMainWindow):
     
 
     def mark_download_complete(self, original_prompt, actual_filename=None):
-        """标记下载完成"""
+        """标记下载完成（支持多个文件）"""
         logging.info(f"mark_download_complete被调用，参数: {original_prompt}, 实际文件名: {actual_filename}")
         found = False
         for data in self.prompt_table_data:
             if data['prompt'] == original_prompt:
                 logging.info(f"找到匹配的提示词，更新状态为成功")
                 data['status'] = '成功'
-                # 保存实际文件名用于缩略图加载
+                # 保存实际文件名用于缩略图加载（支持多个文件）
                 if actual_filename:
-                    data['actual_filename'] = actual_filename
+                    # 如果是多个文件，分割后保存
+                    if "|||" in actual_filename:
+                        data['actual_filenames'] = actual_filename.split("|||")
+                        data['actual_filename'] = data['actual_filenames'][0]  # 兼容：第一张作为主文件
+                    else:
+                        data['actual_filename'] = actual_filename
+                        data['actual_filenames'] = [actual_filename]
                 found = True
                 break
         if not found:
@@ -4600,6 +6115,7 @@ class MainWindow(QMainWindow):
                 self.retry_count = config.get('retry_count', 3)
                 self.save_path = config.get('save_path', '')
                 self.image_ratio = config.get('image_ratio', '3:2')
+                self.num_images = config.get('num_images', 2)  # 加载生成数量配置
                 
                 # 加载风格库
                 self.style_library = config.get('style_library', {})
@@ -4673,6 +6189,7 @@ class MainWindow(QMainWindow):
                 'retry_count': self.retry_count,
                 'save_path': self.save_path,
                 'image_ratio': self.image_ratio,
+                'num_images': self.num_images,  # 保存生成数量配置
                 'style_library': self.style_library,
                 'current_style': self.current_style,
                 'custom_style_content': self.custom_style_content,
@@ -4712,6 +6229,411 @@ class MainWindow(QMainWindow):
         except Exception as e:
             pass
     
+    def show_find_replace_dialog(self):
+        """显示查找和替换对话框"""
+        from PyQt6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QCheckBox, QDialogButtonBox
+        
+        dialog = QDialog(self)
+        dialog.setWindowTitle("查找和替换 - 首帧提示词")
+        dialog.setMinimumWidth(500)
+        
+        layout = QVBoxLayout(dialog)
+        
+        # 查找输入
+        find_layout = QHBoxLayout()
+        find_label = QLabel("查找:")
+        find_label.setFixedWidth(60)
+        self.find_input = QLineEdit()
+        self.find_input.setPlaceholderText("输入要查找的文本...")
+        find_layout.addWidget(find_label)
+        find_layout.addWidget(self.find_input)
+        layout.addLayout(find_layout)
+        
+        # 替换输入
+        replace_layout = QHBoxLayout()
+        replace_label = QLabel("替换为:")
+        replace_label.setFixedWidth(60)
+        self.replace_input = QLineEdit()
+        self.replace_input.setPlaceholderText("输入替换后的文本...")
+        replace_layout.addWidget(replace_label)
+        replace_layout.addWidget(self.replace_input)
+        layout.addLayout(replace_layout)
+        
+        # 选项
+        self.case_sensitive_check = QCheckBox("区分大小写")
+        layout.addWidget(self.case_sensitive_check)
+        
+        # 统计信息
+        self.find_result_label = QLabel("")
+        self.find_result_label.setStyleSheet("color: #666; padding: 10px 0;")
+        layout.addWidget(self.find_result_label)
+        
+        # 按钮
+        button_box = QDialogButtonBox()
+        find_btn = button_box.addButton("查找", QDialogButtonBox.ButtonRole.ActionRole)
+        replace_all_btn = button_box.addButton("全部替换", QDialogButtonBox.ButtonRole.ActionRole)
+        cancel_btn = button_box.addButton("取消", QDialogButtonBox.ButtonRole.RejectRole)
+        
+        find_btn.clicked.connect(lambda: self.find_in_prompts(dialog))
+        replace_all_btn.clicked.connect(lambda: self.replace_in_prompts(dialog))
+        cancel_btn.clicked.connect(dialog.reject)
+        
+        layout.addWidget(button_box)
+        
+        dialog.exec()
+    
+    def find_in_prompts(self, dialog):
+        """在提示词中查找"""
+        find_text = self.find_input.text()
+        if not find_text:
+            self.find_result_label.setText("❌ 请输入要查找的文本")
+            return
+        
+        case_sensitive = self.case_sensitive_check.isChecked()
+        found_count = 0
+        
+        for data in self.prompt_table_data:
+            prompt = data.get('prompt', '')
+            if case_sensitive:
+                if find_text in prompt:
+                    found_count += 1
+            else:
+                if find_text.lower() in prompt.lower():
+                    found_count += 1
+        
+        if found_count > 0:
+            self.find_result_label.setText(f"✅ 找到 {found_count} 个匹配项")
+        else:
+            self.find_result_label.setText("❌ 未找到匹配项")
+    
+    def replace_in_prompts(self, dialog):
+        """替换提示词中的文本"""
+        find_text = self.find_input.text()
+        replace_text = self.replace_input.text()
+        
+        if not find_text:
+            QMessageBox.warning(dialog, "错误", "请输入要查找的文本")
+            return
+        
+        case_sensitive = self.case_sensitive_check.isChecked()
+        replaced_count = 0
+        
+        for data in self.prompt_table_data:
+            prompt = data.get('prompt', '')
+            if case_sensitive:
+                if find_text in prompt:
+                    data['prompt'] = prompt.replace(find_text, replace_text)
+                    replaced_count += 1
+            else:
+                # 不区分大小写的替换
+                import re
+                pattern = re.compile(re.escape(find_text), re.IGNORECASE)
+                new_prompt = pattern.sub(replace_text, prompt)
+                if new_prompt != prompt:
+                    data['prompt'] = new_prompt
+                    replaced_count += 1
+        
+        if replaced_count > 0:
+            self.refresh_prompt_table()
+            QMessageBox.information(dialog, "成功", f"✅ 已替换 {replaced_count} 个匹配项")
+            dialog.accept()
+        else:
+            QMessageBox.information(dialog, "提示", "未找到匹配项，没有进行替换")
+    
+    def ai_rewrite_prompts(self):
+        """AI改写提示词（占位功能）"""
+        QMessageBox.information(
+            self,
+            "功能开发中",
+            "🤖 AI改写功能正在开发中\n\n"
+            "该功能将支持：\n"
+            "• 使用AI模型改写提示词\n"
+            "• 优化语言表达\n"
+            "• 增强细节描述\n"
+            "• 调整风格倾向\n\n"
+            "敬请期待！"
+        )
+    
+    def ai_regenerate_selected(self):
+        """对选中的行使用AI重新生成提示词（使用多账号池）"""
+        import google.generativeai as genai
+        from PIL import Image
+        import io
+        
+        # 获取选中的行
+        selected_rows = sorted(set(index.row() for index in self.prompt_table.selectedIndexes()))
+        
+        if not selected_rows:
+            QMessageBox.warning(self, "提示", "请先选中要重新生成的行")
+            return
+        
+        # 检查是否有原始图片
+        rows_without_images = []
+        valid_rows_data = []
+        
+        for row in selected_rows:
+            if row < len(self.prompt_table_data):
+                data = self.prompt_table_data[row]
+                if not data.get('original_image'):
+                    rows_without_images.append(data.get('group_number', f'G{row+1}'))
+                else:
+                    valid_rows_data.append((row, data))
+        
+        if rows_without_images:
+            QMessageBox.warning(
+                self,
+                "无法生成",
+                f"以下行没有原始图片，无法使用AI生成提示词：\n\n{', '.join(rows_without_images)}\n\n"
+                f"请先为这些行上传原始图片。"
+            )
+            return
+        
+        # 检查多账号池是否可用
+        if not ACCOUNT_POOL_AVAILABLE:
+            QMessageBox.warning(
+                self,
+                "功能不可用",
+                "多账号池功能不可用，请检查模块安装"
+            )
+            return
+        
+        # 获取账号池
+        account_pool = get_account_pool()
+        
+        # 检查是否有可用账号
+        if not account_pool.accounts:
+            QMessageBox.warning(
+                self,
+                "缺少账号",
+                "请先在视频处理设置中配置Google AI Studio账号\n\n"
+                "操作步骤：\n"
+                "1. 点击工具栏的 '🎬 视频处理' 按钮\n"
+                "2. 在多账号标签页中添加Google AI Studio账号"
+            )
+            return
+        
+        # 检查账号池状态
+        status = account_pool.get_pool_status()
+        if status['active_accounts'] == 0:
+            QMessageBox.warning(
+                self,
+                "账号不可用",
+                "当前没有可用的账号\n\n"
+                "所有账号都处于配额限制状态，请稍后再试"
+            )
+            return
+        
+        # 确认操作
+        reply = QMessageBox.question(
+            self,
+            "确认重新生成",
+            f"即将对选中的 {len(valid_rows_data)} 行使用AI重新生成提示词。\n\n"
+            f"⚠️ 这将覆盖现有的首帧提示词和视频提示词内容。\n\n"
+            f"是否继续？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        
+        if reply == QMessageBox.StandardButton.No:
+            return
+        
+        # 创建进度对话框
+        progress_dialog = QDialog(self)
+        progress_dialog.setWindowTitle("AI重新生成中...")
+        progress_dialog.setMinimumWidth(500)
+        progress_dialog.setModal(True)
+        
+        layout = QVBoxLayout(progress_dialog)
+        
+        title_label = QLabel("⚙️ 正在使用AI重新生成提示词...")
+        title_label.setStyleSheet("font-size: 14px; font-weight: bold; padding: 10px;")
+        layout.addWidget(title_label)
+        
+        current_label = QLabel("")
+        current_label.setStyleSheet("color: #666; padding: 5px;")
+        layout.addWidget(current_label)
+        
+        progress_bar = QProgressBar()
+        progress_bar.setMaximum(len(valid_rows_data))
+        progress_bar.setValue(0)
+        layout.addWidget(progress_bar)
+        
+        log_text = QLabel("")
+        log_text.setWordWrap(True)
+        log_text.setStyleSheet("color: #888; font-size: 11px; padding: 5px;")
+        layout.addWidget(log_text)
+        
+        cancel_btn = QPushButton("取消")
+        cancel_btn.clicked.connect(progress_dialog.reject)
+        layout.addWidget(cancel_btn)
+        
+        progress_dialog.show()
+        QApplication.processEvents()
+        
+        # 配置AI模型（使用多账号池）
+        try:
+            # 从配置中读取模型名称（与视频处理使用相同的模型）
+            model_name = self.config.get('video_ai_model', 'gemini-pro')
+            # 移除 "models/" 前缀（如果有）
+            if model_name.startswith('models/'):
+                model_name = model_name.replace('models/', '')
+            
+            logging.info(f"使用AI模型: {model_name}")
+            
+            # 获取提示词模板（使用视频处理的模板）
+            prompt_template = self.config.get('video_prompt_template', 
+                '请分析这张图片，并按照以下格式生成详细的图片描述提示词：\n\n'
+                '[主体]\n'
+                '角色：（描述画面中的主要人物或物体）\n'
+                '表情：（描述表情状态）\n'
+                '动作：（详细描述正在进行的动作）\n\n'
+                '[环境]\n'
+                '（描述场景环境）\n\n'
+                '[时间]\n'
+                '（白天/夜晚等）\n\n'
+                '[天气]\n'
+                '（天气状况）\n\n'
+                '[视角]\n'
+                '（平视/仰视/俯视等）\n\n'
+                '[景别]\n'
+                '（全景/中景/近景/特写）\n\n'
+                '请用简洁准确的语言描述，不要添加多余的修饰。'
+            )
+            
+            success_count = 0
+            fail_count = 0
+            cancelled = False
+            
+            for idx, (row, data) in enumerate(valid_rows_data):
+                if cancelled or not progress_dialog.isVisible():
+                    break
+                
+                group_number = data.get('group_number', f'G{row+1}')
+                current_label.setText(f"正在处理: {group_number} ({idx+1}/{len(valid_rows_data)})")
+                log_text.setText(f"上次处理: {group_number}")
+                QApplication.processEvents()
+                
+                try:
+                    # 获取可用账号
+                    account = account_pool.get_available_account()
+                    if not account:
+                        log_text.setText(f"❌ {group_number}: 没有可用账号")
+                        fail_count += 1
+                        continue
+                    
+                    # 使用账号
+                    if not account_pool.use_account(account):
+                        log_text.setText(f"❌ {group_number}: 账号 {account.name} 配额已满")
+                        fail_count += 1
+                        continue
+                    
+                    # 配置API
+                    genai.configure(api_key=account.api_key)
+                    model = genai.GenerativeModel(model_name)
+                    
+                    # 加载图片
+                    image_path = Path(data['original_image'])
+                    if not image_path.exists():
+                        log_text.setText(f"❌ {group_number}: 图片文件不存在")
+                        fail_count += 1
+                        continue
+                    
+                    pil_image = Image.open(image_path)
+                    
+                    # 调用AI生成
+                    try:
+                        response = model.generate_content([prompt_template, pil_image])
+                        result_text = response.text
+                    except Exception as e:
+                        error_message = str(e)
+                        
+                        # 检查是否是配额超限错误
+                        if "ResourceExhausted" in str(type(e).__name__) or "429" in error_message:
+                            # 标记账号配额超限
+                            account_pool.mark_account_quota_exceeded(account)
+                            log_text.setText(f"⚠️ {group_number}: 账号 {account.name} 配额超限，已自动切换")
+                            fail_count += 1
+                            continue
+                        
+                        # 检查是否是权限错误
+                        elif "403" in error_message or "Forbidden" in error_message:
+                            account_pool.mark_account_error(account)
+                            log_text.setText(f"❌ {group_number}: 账号 {account.name} 权限错误")
+                            fail_count += 1
+                            continue
+                        
+                        # 检查是否是认证错误
+                        elif "401" in error_message or "Unauthorized" in error_message:
+                            account_pool.mark_account_error(account)
+                            log_text.setText(f"❌ {group_number}: 账号 {account.name} 认证错误")
+                            fail_count += 1
+                            continue
+                        
+                        # 其他错误
+                        else:
+                            log_text.setText(f"❌ {group_number}: API调用失败 - {error_message}")
+                            fail_count += 1
+                            continue
+                    
+                    # 解析结果 - 将整个结果作为首帧提示词
+                    # 因为新模板生成的是详细的结构化描述，适合作为首帧提示词
+                    first_frame_prompt = result_text.strip()
+                    
+                    # 视频提示词留空，用户可手动填写或后续优化
+                    video_prompt = ""
+                    
+                    # 更新数据
+                    data['prompt'] = first_frame_prompt
+                    data['video_prompt'] = video_prompt
+                    
+                    success_count += 1
+                    log_text.setText(f"✅ {group_number}: 生成成功 (使用账号: {account.name})")
+                    
+                except Exception as e:
+                    error_msg = str(e)
+                    logging.error(f"生成提示词失败 ({group_number}): {error_msg}", exc_info=True)
+                    
+                    # 处理API错误
+                    if account:
+                        if "429" in error_msg or "quota" in error_msg.lower():
+                            account_pool.handle_quota_error(account)
+                            log_text.setText(f"❌ {group_number}: 账号 {account.name} 配额超限")
+                        else:
+                            account_pool.handle_api_error(account, error_msg)
+                            log_text.setText(f"❌ {group_number}: API错误 - {error_msg[:50]}")
+                    else:
+                        log_text.setText(f"❌ {group_number}: {error_msg[:50]}")
+                    
+                    fail_count += 1
+                
+                progress_bar.setValue(idx + 1)
+                QApplication.processEvents()
+            
+            # 刷新表格
+            self.refresh_prompt_table()
+            
+            # 显示结果
+            current_label.setText("✅ 生成完成")
+            cancel_btn.setText("关闭")
+            
+            QMessageBox.information(
+                progress_dialog,
+                "生成完成",
+                f"AI重新生成完成！\n\n"
+                f"✅ 成功: {success_count}\n"
+                f"❌ 失败: {fail_count}"
+            )
+            
+            progress_dialog.accept()
+            
+        except Exception as e:
+            logging.error(f"AI重新生成失败: {e}", exc_info=True)
+            progress_dialog.accept()
+            QMessageBox.critical(
+                self,
+                "错误",
+                f"AI重新生成失败：\n{str(e)}"
+            )
+    
     def play_completion_sound(self):
         """播放任务完成提示音"""
         try:
@@ -4728,13 +6650,176 @@ class MainWindow(QMainWindow):
             # 如果播放声音失败，忽略错误
             pass
     
+    def pause_generation(self):
+        """暂停生成过程"""
+        if self.generation_in_progress and not self.generation_paused:
+            self.generation_paused = True
+            self.pause_generation_button.setEnabled(False)
+            self.resume_generation_button.setEnabled(True)
+            self.generate_button.setEnabled(False)
+            
+            # 显示暂停提示
+            QMessageBox.information(
+                self,
+                "生成已暂停",
+                "生成过程已暂停。您可以修改生成图，然后点击\"恢复生成\"继续。"
+            )
+            
+            logging.info("生成过程已暂停")
+    
+    def resume_generation(self):
+        """恢复生成过程"""
+        if self.generation_in_progress and self.generation_paused:
+            self.generation_paused = False
+            self.pause_generation_button.setEnabled(True)
+            self.resume_generation_button.setEnabled(False)
+            self.generate_button.setEnabled(False)
+            
+            # 继续处理待生成的任务
+            self._continue_pending_generation()
+            
+            logging.info("生成过程已恢复")
+    
+    def _continue_pending_generation(self):
+        """继续处理待生成的任务"""
+        if not self.pending_generation_tasks:
+            # 没有待处理的任务，检查是否所有任务都完成
+            self._check_generation_completion()
+            return
+        
+        # 继续处理下一个任务
+        task = self.pending_generation_tasks.pop(0)
+        self._process_single_generation_task(task)
+    
+    def _process_single_generation_task(self, task):
+        """处理单个生成任务"""
+        if self.generation_paused:
+            # 如果暂停了，将任务放回队列
+            self.pending_generation_tasks.insert(0, task)
+            return
+        
+        # 执行生成任务
+        prompt = task['prompt']
+        image_data_list = task['image_data_list']
+        number = task['number']
+        idx = task['idx']
+        original_prompt = task['original_prompt']
+        
+        # 更新状态为生成中
+        if 0 <= idx < len(self.prompt_table_data):
+            self.prompt_table_data[idx]['status'] = '生成中'
+            self.refresh_prompt_table()
+        
+        # 调用原有的生成逻辑
+        self.run_async_worker(prompt, image_data_list, number, idx, original_prompt)
+    
+    def _check_generation_completion(self):
+        """检查生成是否完成"""
+        # 检查是否还有未完成的任务
+        pending_count = sum(1 for data in self.prompt_table_data 
+                          if data['status'] in ['等待中', '生成中'])
+        
+        if pending_count == 0:
+            # 所有任务完成
+            self.generation_in_progress = False
+            self.generation_paused = False
+            self.pause_generation_button.setEnabled(False)
+            self.resume_generation_button.setEnabled(False)
+            self.generate_button.setEnabled(True)
+            
+            # 显示完成提示
+            QMessageBox.information(
+                self,
+                "生成完成",
+                f"所有图片生成完成！\n共生成 {self.completed_images} 张图片。"
+            )
+            
+            logging.info(f"生成完成，共生成 {self.completed_images} 张图片")
+
     def closeEvent(self, event):
         """窗口关闭事件"""
         self.save_config()
         event.accept()
 
+def handle_exception(exc_type, exc_value, exc_traceback):
+    """全局异常处理函数"""
+    # 记录异常
+    logging.error("=" * 80)
+    logging.error("❌ 未捕获的异常:")
+    logging.error(f"异常类型: {exc_type.__name__}")
+    logging.error(f"异常信息: {exc_value}")
+    logging.error("异常堆栈:", exc_info=(exc_type, exc_value, exc_traceback))
+    logging.error("=" * 80)
+    
+    # 强制刷新日志，确保异常被记录
+    for handler in logging.root.handlers:
+        try:
+            handler.flush()
+        except:
+            pass
+    
+    # 显示友好的错误提示
+    error_msg = f"程序发生错误：\n\n{str(exc_value)}\n\n详细信息已记录到日志文件 sora_generator.log"
+    try:
+        from PyQt6.QtWidgets import QMessageBox
+        QMessageBox.critical(None, "程序错误", error_msg)
+    except:
+        print(error_msg)
+
 if __name__ == '__main__':
-    app = QApplication(sys.argv)
-    window = MainWindow()
-    window.show()
-    sys.exit(app.exec()) 
+    try:
+        # 设置全局异常处理
+        sys.excepthook = handle_exception
+        
+        # 日志已经在模块级别配置，这里只需记录启动信息
+        logging.info("=" * 60)
+        logging.info("📱 应用程序主线程启动")
+        logging.info(f"🐍 Python版本: {sys.version}")
+        logging.info(f"📂 工作目录: {os.getcwd()}")
+        logging.info(f"⏰ 启动时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        logging.info("=" * 60)
+        
+        # 创建应用程序
+        app = QApplication(sys.argv)
+        logging.info("✅ QApplication 创建成功")
+        
+        # 创建主窗口
+        window = MainWindow()
+        logging.info("✅ MainWindow 创建成功")
+        
+        # 显示窗口
+        window.show()
+        logging.info("✅ 窗口显示成功，等待用户操作...")
+        
+        # 运行应用程序
+        logging.info("🔄 进入事件循环...")
+        exit_code = app.exec()
+        
+        # 程序退出时强制刷新日志
+        logging.info("=" * 60)
+        logging.info(f"🛑 程序正常退出，退出码: {exit_code}")
+        logging.info(f"⏰ 退出时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+        logging.info("=" * 60)
+        
+        # 强制刷新所有日志处理器
+        for handler in logging.root.handlers:
+            handler.flush()
+        
+        sys.exit(exit_code)
+        
+    except Exception as e:
+        error_msg = f"程序启动失败: {str(e)}"
+        logging.error("=" * 60)
+        logging.error("❌ 致命错误：程序启动失败")
+        logging.error(error_msg, exc_info=True)
+        logging.error("=" * 60)
+        
+        # 强制刷新日志
+        for handler in logging.root.handlers:
+            handler.flush()
+        
+        try:
+            QMessageBox.critical(None, "启动失败", error_msg)
+        except:
+            print(error_msg)
+        sys.exit(1) 

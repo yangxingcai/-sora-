@@ -7,3 +7,4 @@ aiohttp
 opencv-python
 google-generativeai
 pillow
+pypinyin

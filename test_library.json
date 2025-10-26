@@ -1,0 +1,44 @@
+{
+  "version": "1.0",
+  "updated_at": "2025-10-21T20:02:09.147100",
+  "characters": [
+    {
+      "name": "rumikid",
+      "image_paths": [
+        "images/rumikid_1.png",
+        "images/rumikid_2.png"
+      ],
+      "aliases": [
+        "rumi",
+        "kid"
+      ],
+      "tags": [
+        "主角",
+        "男性"
+      ],
+      "category_type": "",
+      "category_class": "",
+      "usage_count": 6,
+      "created_at": "2025-10-21T20:01:53.522622",
+      "updated_at": "2025-10-21T20:02:09.147081"
+    },
+    {
+      "name": "jinu",
+      "image_paths": [
+        "images/jinu_1.png"
+      ],
+      "aliases": [
+        "jin"
+      ],
+      "tags": [
+        "主角",
+        "女性"
+      ],
+      "category_type": "",
+      "category_class": "",
+      "usage_count": 0,
+      "created_at": "2025-10-21T20:01:53.523452",
+      "updated_at": "2025-10-21T20:01:53.523464"
+    }
+  ]
+}

@@ -415,7 +415,7 @@ class CharacterManagerDialog(QDialog):
         add_btn.clicked.connect(self.add_character)
         toolbar_layout.addWidget(add_btn)
         
-        # 批量导入按钮（新增）
+        # 批量导入按钮（从文件夹导入）
         batch_import_btn = QPushButton("📁 批量导入")
         batch_import_btn.setStyleSheet("""
             QPushButton {
@@ -430,18 +430,33 @@ class CharacterManagerDialog(QDialog):
                 background-color: #f57c00;
             }
         """)
-        batch_import_btn.setToolTip("批量导入图片文件\n自动使用文件名作为角色名")
-        batch_import_btn.clicked.connect(self.batch_import_characters)
+        batch_import_btn.setToolTip("从文件夹批量导入图片\n自动使用文件名作为角色名\n支持设置分类（类型/分类）")
+        batch_import_btn.clicked.connect(self.batch_import_from_folder)
         toolbar_layout.addWidget(batch_import_btn)
         
-        # 导入导出
+        # 批量导出按钮（导出到文件夹或ZIP）
+        batch_export_btn = QPushButton("📤 批量导出")
+        batch_export_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #4caf50;
+                color: white;
+                border: none;
+                border-radius: 6px;
+                padding: 8px 16px;
+                font-weight: bold;
+            }
+            QPushButton:hover {
+                background-color: #45a049;
+            }
+        """)
+        batch_export_btn.setToolTip("导出角色库到文件夹或ZIP\n保持两层文件夹结构")
+        batch_export_btn.clicked.connect(self.batch_export_library)
+        toolbar_layout.addWidget(batch_export_btn)
+        
+        # 导入CSV（保留旧功能）
         import_btn = QPushButton("📥 导入CSV")
         import_btn.clicked.connect(self.import_csv)
         toolbar_layout.addWidget(import_btn)
-        
-        export_btn = QPushButton("📤 导出CSV")
-        export_btn.clicked.connect(self.export_csv)
-        toolbar_layout.addWidget(export_btn)
         
         layout.addLayout(toolbar_layout)
         
@@ -543,8 +558,142 @@ class CharacterManagerDialog(QDialog):
         results = self.library.search_characters(query)
         self.refresh_display(results)
     
+    def batch_import_from_folder(self):
+        """从文件夹批量导入角色（新功能）"""
+        from PyQt6.QtWidgets import QInputDialog
+        
+        # 选择文件夹
+        folder_path = QFileDialog.getExistingDirectory(
+            self,
+            "选择图片文件夹",
+            ""
+        )
+        
+        if not folder_path:
+            return
+        
+        # 询问分类信息
+        category_type, ok1 = QInputDialog.getText(
+            self,
+            "设置分类",
+            "第一层分类（类型）：\n例如：kpop, 山海经, 角色等\n留空表示'未分类'",
+            QLineEdit.EchoMode.Normal,
+            ""
+        )
+        
+        if not ok1:
+            return
+        
+        category_class, ok2 = QInputDialog.getText(
+            self,
+            "设置分类",
+            "第二层分类（分类）：\n例如：人物, 道具, 场景等\n留空表示'未分类'",
+            QLineEdit.EchoMode.Normal,
+            ""
+        )
+        
+        if not ok2:
+            return
+        
+        # 执行批量导入
+        try:
+            success, fail, errors = self.library.batch_import_from_folder(
+                folder_path,
+                category_type=category_type.strip(),
+                category_class=category_class.strip()
+            )
+            
+            # 刷新显示
+            self.refresh_display()
+            
+            # 显示结果
+            if errors:
+                error_msg = "\n".join(errors[:5])  # 只显示前5个错误
+                if len(errors) > 5:
+                    error_msg += f"\n... 还有 {len(errors)-5} 个错误"
+                QMessageBox.information(
+                    self,
+                    "批量导入完成",
+                    f"✅ 成功: {success} 个文件\n"
+                    f"❌ 失败: {fail} 个文件\n\n"
+                    f"错误详情：\n{error_msg}"
+                )
+            else:
+                QMessageBox.information(
+                    self,
+                    "批量导入完成",
+                    f"✅ 成功导入 {success} 个角色！\n\n"
+                    f"类型: {category_type or '未分类'}\n"
+                    f"分类: {category_class or '未分类'}\n\n"
+                    f"图片已保存到:\ncharacter_library/{category_type or '未分类'}/{category_class or '未分类'}/"
+                )
+        
+        except Exception as e:
+            logging.error(f"批量导入失败: {e}", exc_info=True)
+            QMessageBox.critical(self, "错误", f"批量导入失败：\n{str(e)}")
+    
+    def batch_export_library(self):
+        """批量导出角色库"""
+        from PyQt6.QtWidgets import QInputDialog
+        
+        # 询问导出方式
+        items = ["📁 导出为文件夹", "📦 导出为ZIP压缩包"]
+        item, ok = QInputDialog.getItem(
+            self,
+            "选择导出方式",
+            "请选择导出格式：",
+            items,
+            0,
+            False
+        )
+        
+        if not ok:
+            return
+        
+        is_zip = "ZIP" in item
+        
+        # 选择保存位置
+        if is_zip:
+            save_path, _ = QFileDialog.getSaveFileName(
+                self,
+                "保存ZIP文件",
+                "character_library_export.zip",
+                "ZIP文件 (*.zip)"
+            )
+        else:
+            save_path = QFileDialog.getExistingDirectory(
+                self,
+                "选择导出目录",
+                ""
+            )
+        
+        if not save_path:
+            return
+        
+        try:
+            # 执行导出
+            if is_zip:
+                success = self.library.export_to_zip(save_path)
+            else:
+                success = self.library.export_to_folder(save_path)
+            
+            if success:
+                QMessageBox.information(
+                    self,
+                    "导出成功",
+                    f"✅ 角色库已成功导出到：\n{save_path}\n\n"
+                    f"📊 导出了 {len(self.library.characters)} 个角色\n"
+                    f"保持了两层文件夹结构（类型/分类）"
+                )
+            else:
+                QMessageBox.warning(self, "导出失败", "导出失败，请查看日志文件！")
+        
+        except Exception as e:
+            logging.error(f"导出失败: {e}", exc_info=True)
+            QMessageBox.critical(self, "错误", f"导出失败：\n{str(e)}")
+    
     def batch_import_characters(self):
-        """批量导入角色"""
+        """批量导入角色（旧功能 - 保留）"""
         # 选择图片文件
         file_paths, _ = QFileDialog.getOpenFileNames(
             self,

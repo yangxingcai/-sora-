@@ -160,26 +160,48 @@ class ThumbnailLabel(QLabel):
     def enterEvent(self, event):
         """鼠标进入 - 显示预览"""
         if self.image_path and Path(self.image_path).exists():
-            # 计算预览窗口位置（在鼠标旁边）
-            cursor_pos = QCursor.pos()
-            
             self.preview_dialog = ImagePreviewDialog(self.image_path, parent=self.window())
             
             # 获取屏幕尺寸
             screen = self.screen()
             screen_geometry = screen.availableGeometry()
             
-            # 计算位置，确保不超出屏幕
-            x = cursor_pos.x() + 20
-            y = cursor_pos.y() + 20
+            # 获取缩略图在屏幕上的位置
+            thumbnail_pos = self.mapToGlobal(QPoint(0, 0))
+            thumbnail_center_x = thumbnail_pos.x() + self.width() // 2
+            thumbnail_center_y = thumbnail_pos.y() + self.height() // 2
             
             dialog_width = self.preview_dialog.width()
             dialog_height = self.preview_dialog.height()
             
+            # 优先在缩略图右侧显示
+            x = thumbnail_pos.x() + self.width() + 10
+            y = thumbnail_center_y - dialog_height // 2
+            
+            # 如果右侧空间不够，尝试左侧
             if x + dialog_width > screen_geometry.right():
-                x = cursor_pos.x() - dialog_width - 20
-            if y + dialog_height > screen_geometry.bottom():
-                y = cursor_pos.y() - dialog_height - 20
+                x = thumbnail_pos.x() - dialog_width - 10
+            
+            # 如果左侧也不够，显示在缩略图上方或下方
+            if x < screen_geometry.left():
+                x = thumbnail_center_x - dialog_width // 2
+                # 尝试上方
+                y = thumbnail_pos.y() - dialog_height - 10
+                # 如果上方不够，显示在下方
+                if y < screen_geometry.top():
+                    y = thumbnail_pos.y() + self.height() + 10
+            
+            # 确保Y坐标在屏幕范围内
+            if y < screen_geometry.top():
+                y = screen_geometry.top() + 10
+            elif y + dialog_height > screen_geometry.bottom():
+                y = screen_geometry.bottom() - dialog_height - 10
+            
+            # 确保X坐标在屏幕范围内
+            if x < screen_geometry.left():
+                x = screen_geometry.left() + 10
+            elif x + dialog_width > screen_geometry.right():
+                x = screen_geometry.right() - dialog_width - 10
             
             self.preview_dialog.move(x, y)
             self.preview_dialog.show()

@@ -1,59 +1,138 @@
-# 项目规则 - Sora 批量生图工具扩展
+# Cursor Rules - Sora 批量生图工具
 
 ## 项目概述
-这是一个基于PyQt6的Sora API批量生图工具，现在需要扩展视频处理功能。
+这是一个基于PyQt6的Sora API批量生图工具，包含视频处理、AI提示词生成、多账号管理等功能。
 
-## 核心需求
-1. **视频上传与场景分析**
-   - 支持常见视频格式（mp4, avi, mov等）
-   - 自动检测场景变化并提取首帧
-   - 基于OpenCV实现场景检测
+## 核心开发规范
 
-2. **场景预览与选择界面**
-   - 网格布局显示所有提取的场景帧缩略图
-   - 支持多选/单选操作
-   - 大图预览功能
+### 1. Python语法和缩进规范
+- **严格遵循PEP 8缩进标准**：使用4个空格缩进，禁止使用Tab
+- **方法定义缩进**：所有类方法必须正确缩进在类内部
+- **代码块缩进**：if/for/while/try等代码块必须正确缩进
+- **多行语句缩进**：参数列表、函数调用等需要换行时，后续行必须正确缩进
 
-3. **Google AI Studio 集成**
-   - 使用Gemini模型生成提示词
-   - 支持自定义提示词模板格式
-   - API密钥配置管理
+```python
+# ✅ 正确示例
+class VideoProcessDialog(QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setup_ui()
+    
+    def on_analysis_finished(self, scenes):
+        if scenes:
+            self.update_scene_preview(scenes)
+        else:
+            self.show_error("没有检测到场景")
 
-4. **流程集成**
-   - 将生成的提示词自动导入主程序
-   - 保持现有批量生图功能不变
+# ❌ 错误示例 - 缩进不一致
+class VideoProcessDialog(QDialog):
+    def __init__(self, parent=None):
+    super().__init__(parent)  # 缩进错误
+        self.setup_ui()
+```
 
-## 代码规范
-- **UI风格**: 保持与现有SettingsDialog一致的现代化卡片式设计
-- **异步处理**: 视频处理使用多线程，避免界面卡顿
-- **错误处理**: 完善的异常捕获和用户提示
-- **配置管理**: 使用现有的JSON配置系统存储API密钥等设置
+### 2. 编码问题解决方案
+- **Windows编码问题**：所有测试脚本必须使用UTF-8编码
+- **中文字符处理**：使用 `safe_print` 函数避免编码错误
+- **文件读写**：明确指定UTF-8编码
 
-## 技术栈要求
-- **视频处理**: OpenCV (cv2)
-- **AI集成**: google-generativeai
-- **UI框架**: PyQt6 (与现有代码保持一致)
-- **图像处理**: PIL/Pillow
+```python
+# 编码问题永久解决方案
+import sys
+import codecs
 
-## 文件结构
-- 新建 `video_processor.py` 包含视频处理核心逻辑
-- 在现有 `main.py` 中添加视频处理对话框类
-- 复用现有的配置管理、图片处理工具函数
+# 确保Windows下正确编码
+if sys.platform == "win32":
+    sys.stdout = codecs.getwriter("utf-8")(sys.stdout.detach())
+    sys.stderr = codecs.getwriter("utf-8")(sys.stderr.detach())
 
-## 注意事项
-- 保持向后兼容，不影响现有功能
-- 视频处理过程要有进度反馈
-- 大文件视频处理要考虑内存优化
-- Google API调用要有重试机制和错误处理
+def safe_print(message):
+    """安全打印函数，避免编码错误"""
+    message = str(message).encode('ascii', 'replace').decode('ascii')
+    print(message)
+```
 
-## 测试要求
-- 视频文件格式兼容性测试
-- 场景检测准确性验证
-- API调用稳定性测试
-- 内存使用监控
+### 3. 测试脚本规范
+- **使用模板**：所有测试脚本必须基于 `universal_test_template.py`
+- **编码处理**：必须包含编码设置和 `safe_print` 函数
+- **错误处理**：包含完整的异常捕获和错误报告
+- **清理机制**：测试完成后自动清理临时文件
 
-## 代码质量
-- 添加详细的代码注释
-- 保持与现有代码一致的命名规范
-- 适当的日志记录
-- 资源释放（文件句柄、内存等）
+```python
+# 测试脚本标准模板
+import sys
+import codecs
+
+# 编码设置
+if sys.platform == "win32":
+    sys.stdout = codecs.getwriter("utf-8")(sys.stdout.detach())
+    sys.stderr = codecs.getwriter("utf-8")(sys.stderr.detach())
+
+def safe_print(message):
+    message = str(message).encode('ascii', 'replace').decode('ascii')
+    print(message)
+
+def run_test():
+    """测试主函数"""
+    try:
+        safe_print("开始测试...")
+        # 测试逻辑
+        safe_print("测试完成")
+    except Exception as e:
+        safe_print(f"测试失败: {e}")
+        sys.exit(1)
+
+if __name__ == "__main__":
+    run_test()
+```
+
+### 4. 代码质量检查
+- **语法验证**：每次修改后必须进行语法检查
+- **导入测试**：确保所有模块可以正常导入
+- **缩进检查**：使用IDE的自动格式化功能
+- **编码验证**：确保中文字符正确处理
+
+### 5. 文件结构规范
+```
+sora/
+├── main.py                    # 主程序入口
+├── video_dialog.py           # 视频处理对话框
+├── video_processor.py        # 视频处理核心逻辑
+├── account_pool.py           # 多账号管理
+├── proxy_gemini_api.py       # 代理API接口
+├── proxy_gemini_dialog.py    # 代理API配置对话框
+├── universal_test_template.py # 测试脚本模板
+├── quick_test_utils.py       # 测试工具函数
+├── .cursorrules              # 开发规范（本文件）
+└── 各种配置文件.json
+```
+
+### 6. 常见错误预防
+- **缩进错误**：使用IDE的自动缩进功能，避免手动调整
+- **编码错误**：所有包含中文的脚本必须使用UTF-8编码
+- **语法错误**：修改代码后立即进行语法检查
+- **导入错误**：确保所有依赖模块正确安装和导入
+
+### 7. 调试和测试流程
+1. **语法检查**：`python -m py_compile filename.py`
+2. **导入测试**：`python -c "import filename"`
+3. **功能测试**：使用标准测试模板
+4. **编码测试**：确保中文字符正确显示
+
+### 8. 代码审查要点
+- [ ] 缩进是否一致（4个空格）
+- [ ] 中文字符是否正确处理
+- [ ] 异常处理是否完整
+- [ ] 导入语句是否正确
+- [ ] 方法定义是否在类内部
+- [ ] 代码块是否正确缩进
+
+## 重要提醒
+- **每次修改代码后必须进行语法检查**
+- **所有测试脚本必须使用编码解决方案**
+- **遇到缩进问题立即使用IDE自动格式化**
+- **中文字符问题必须使用safe_print函数**
+
+---
+**最后更新**: 2024年12月
+**维护者**: AI Assistant
