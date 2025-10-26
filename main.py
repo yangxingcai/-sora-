@@ -63,7 +63,7 @@ try:
 except ImportError:
     logging.warning("多账号池管理模块未找到，多账号功能受限")
     ACCOUNT_POOL_AVAILABLE = False
-    GALLERY_DIALOG_AVAILABLE = False
+    IMAGE_GALLERY_AVAILABLE = False
 
 # 导入角色库管理
 try:
@@ -5146,7 +5146,7 @@ class MainWindow(QMainWindow):
                             return
                         
                         # 使用画廊对话框（如果可用）
-                        if GALLERY_DIALOG_AVAILABLE:
+                        if IMAGE_GALLERY_AVAILABLE:
                             dialog = ImageGalleryDialog(image_paths, parent=self)
                             # 连接信号：如果用户删除或重新排序了图片，更新数据
                             dialog.images_changed.connect(
